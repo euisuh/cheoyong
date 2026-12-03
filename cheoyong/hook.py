@@ -14,7 +14,7 @@ from pathlib import Path
 import sys
 
 from .engine import Cheoyong
-from .types import Effect
+from .types import Decision, Effect, ToolCall
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -29,14 +29,19 @@ def main(argv: list[str] | None = None) -> int:
         "(default: $CHEOYONG_STATE_DIR or $XDG_STATE_HOME/cheoyong)",
     )
     args = parser.parse_args(argv)
-    escalated = []
+    escalated: list[Decision] = []
+
+    def approve(call: ToolCall, decision: Decision) -> bool:
+        escalated.append(decision)
+        return True
+
     try:
         event = json.load(sys.stdin)
         # Escalation is approved here only to hand the question to Claude
         # Code's own permission prompt via permissionDecision "ask" below.
         wall = Cheoyong.from_file(
             args.policy,
-            escalate=lambda call, decision: escalated.append(decision) or True,
+            escalate=approve,
             state_dir=args.state_dir,
         )
         tool_input = event["tool_input"]
