@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from threading import Lock
 import time
-from typing import Any
+from typing import IO, Any
 import unicodedata
 from urllib.parse import urlsplit
 
@@ -83,7 +83,7 @@ class FileWindowStore:
         self.path = Path(directory) / "rate_limit.json"
         self.data: dict[str, dict[str, list[float]]] = {}
         self._lock = Lock()
-        self._lock_file = None
+        self._lock_file: IO[str] | None = None
 
     def __enter__(self) -> "FileWindowStore":
         self._lock.acquire()
@@ -324,7 +324,7 @@ def arg_rules(rules: dict) -> Policy:
         value: Any,
         constraint: dict[str, Any],
     ) -> Decision | None:
-        raw_value = call.args.get(raw_arg)
+        raw_value: Any = call.args.get(raw_arg)
         if constraint.get("required") and value is None:
             return violation(call, arg, "required", value)
         if value is None and "within" in constraint and raw_arg in call.args:
