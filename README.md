@@ -4,10 +4,8 @@ A policy layer for LLM agent tool calls: allow, deny, rate-limit, escalate, and 
 
 ## Quick start
 
-From a clone:
-
 ```sh
-pip install -e .            # library, cheoyong-demo, cheoyong-hook
+pip install cheoyong        # library, cheoyong-demo, cheoyong-hook
 ```
 
 Register the Claude Code hook using [`examples/claude-code/settings.json`](examples/claude-code/settings.json). Replace the policy path with the absolute path to [`examples/claude-code/policy.yaml`](examples/claude-code/policy.yaml):
@@ -31,6 +29,7 @@ Register the Claude Code hook using [`examples/claude-code/settings.json`](examp
 ```
 
 [![CI](https://github.com/euisuh/cheoyong/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/euisuh/cheoyong/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/cheoyong)](https://pypi.org/project/cheoyong/)
 
 The name comes from Cheoyong (처용), a figure in Silla folklore whose mask hung on a doorway to keep plague spirits out.
 
@@ -40,11 +39,16 @@ An agent loop takes a tool name and arguments chosen by a model and executes the
 
 ## Install
 
-Python 3.10+. Not published to PyPI; install from a clone:
+Python 3.10+.
 
 ```sh
-pip install -e .            # library, cheoyong-demo, cheoyong-hook
-pip install -e '.[dev]'     # plus pytest and ruff
+pip install cheoyong        # library, cheoyong-demo, cheoyong-hook
+```
+
+For development, from a clone:
+
+```sh
+pip install -e '.[dev]'     # plus pytest, ruff and mypy
 python -m pytest -q
 ```
 
@@ -275,6 +279,6 @@ In scope, with tests (`tests/test_bypass.py`, `tests/test_normalize.py`, `tests/
 
 ## Relationship to gumiho
 
-[`gumiho`](https://github.com/euisuh/gumiho) measures whether indirect prompt injection persuades models and how mitigations change attack success. This repository is the enforcement side: given a concrete tool call, decide before the side effect. The demo mirrors gumiho's threat shapes without importing its code or claiming susceptibility rates.
+[`gumiho`](https://github.com/euisuh/research-gumiho) measures whether indirect prompt injection persuades models and how mitigations change attack success. This repository is the enforcement side: given a concrete tool call, decide before the side effect. The demo mirrors gumiho's threat shapes without importing its code or claiming susceptibility rates.
 
 Formerly known as agent-toolwall.

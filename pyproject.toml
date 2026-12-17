@@ -9,6 +9,23 @@ description = "Policy enforcement between an LLM agent and its tools"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Euisuh Jeong"}]
+keywords = ["llm", "agents", "tool-calls", "policy", "prompt-injection", "security", "claude-code"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Security",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Typing :: Typed",
+]
 dependencies = ["pyyaml>=6"]
 
 [project.scripts]
@@ -19,7 +36,10 @@ cheoyong-hook = "cheoyong.hook:main"
 dev = ["pytest", "ruff", "mypy", "types-PyYAML"]
 
 [project.urls]
+Homepage = "https://github.com/euisuh/cheoyong"
 Repository = "https://github.com/euisuh/cheoyong"
+Issues = "https://github.com/euisuh/cheoyong/issues"
+Security = "https://github.com/euisuh/cheoyong/blob/main/SECURITY.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["cheoyong"]
