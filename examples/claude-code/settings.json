@@ -6,7 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cheoyong-hook --policy /home/you/.claude/cheoyong-policy.yaml"
+            "command": "/home/you/.local/bin/cheoyong-hook --policy /home/you/.claude/cheoyong-policy.yaml --audit /home/you/.claude/cheoyong-audit.jsonl --rewrite-input",
+            "onFailure": "block"
           }
         ]
       }

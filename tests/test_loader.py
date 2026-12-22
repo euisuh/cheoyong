@@ -1,10 +1,12 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
 import yaml
 
 from cheoyong import Effect, PolicyError, Cheoyong, load_policy_file
+from cheoyong.demo import DEMO_POLICY
 from cheoyong.loader import main
 from cheoyong.policies import (
     arg_rules,
@@ -30,7 +32,7 @@ def assert_rejected(tmp_path: Path, data, key_path: str) -> None:
 
 
 def test_emitted_policy_order_matches_contract() -> None:
-    policies, default, audit = load_policy_file("cheoyong/demo_policy.yaml")
+    policies, default, audit = load_policy_file(DEMO_POLICY)
     assert [policy._cheoyong_name for policy in policies] == [
         "arg_rules:*",
         "tool_allowlist:read_file,http_get,send_email,submit_order,write_file",
@@ -43,7 +45,7 @@ def test_emitted_policy_order_matches_contract() -> None:
 
 
 def test_round_trip_matches_hand_constructed_engine() -> None:
-    loaded = Cheoyong.from_file("cheoyong/demo_policy.yaml", escalate=lambda *_: True)
+    loaded = Cheoyong.from_file(str(DEMO_POLICY), escalate=lambda *_: True)
     hand = Cheoyong(
         [
             arg_rules({"*": {"*": {"denies": "CANARY-[0-9A-F]{4}"}}}),
@@ -254,3 +256,44 @@ def test_json_and_yaml_load_identically(tmp_path: Path) -> None:
             json_decision.effect,
             json_decision.policy,
         )
+
+
+@pytest.mark.parametrize(
+    ("name", "source", "reason"),
+    [
+        ("p.yaml", "version: 1\ndefault: deny\ndefault: allow\n", "duplicate"),
+        ("p.json", '{"version":1,"default":"deny","default":"allow"}', "duplicate"),
+        ("p.yaml", "version: 1\ndefault: deny\ntools: {Read: {}, read: {}}", "ambiguous tool"),
+        ("p.yaml", "version: 1\ndefault: deny\ntools: {x: {args: {to: {}, tо: {}}}}", "ambiguous argument"),
+        ("p.yaml", "version: 1\ndefault: deny\ntools: {'*': {allow: false}}", r"tools\.\*\.allow"),
+    ],
+)
+def test_ambiguous_policies_are_rejected(tmp_path, name, source, reason):
+    policy = tmp_path / name
+    policy.write_text(source, encoding="utf-8")
+    with pytest.raises(PolicyError, match=reason):
+        load_policy_file(policy)
+
+
+def test_relative_audit_belongs_to_policy_directory(monkeypatch, tmp_path):
+    config = tmp_path / "config"
+    config.mkdir()
+    policy = write_yaml(config, {**BASE, "audit": {"path": "audit.jsonl"}})
+    monkeypatch.chdir(tmp_path)
+    Cheoyong.from_file(str(policy)).check("tool", {})
+    audit = config / "audit.jsonl"
+    assert json.loads(audit.read_text())["effect"] == "deny"
+    assert not (tmp_path / "audit.jsonl").exists()
+    if os.name == "posix":
+        assert audit.stat().st_mode & 0o777 == 0o600
+
+
+def test_explicit_empty_argument_rules_allow_only_empty_args(tmp_path):
+    from cheoyong import Cheoyong, Effect
+
+    policy = tmp_path / "policy.yaml"
+    policy.write_text("version: 1\ndefault: allow\ntools: {ping: {args: {}}, pong: {}}\n")
+    wall = Cheoyong.from_file(str(policy))
+    assert wall.check("ping", {}).effect is Effect.ALLOW
+    assert wall.check("ping", {"extra": 1}).effect is Effect.DENY
+    assert wall.check("pong", {"extra": 1}).effect is Effect.ALLOW

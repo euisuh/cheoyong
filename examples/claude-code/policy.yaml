@@ -1,35 +1,59 @@
 # Example Cheoyong policy for Claude Code's PreToolUse hook.
-# Replace /home/you/src/ with the directory Claude may write to.
+# File paths are scoped to the working directory reported by Claude Code.
 # Unlisted tools (including every mcp__* tool) are denied by `default: deny`.
 version: 1
 default: deny
+audit:
+  redact: [content, old_string, new_string, command, prompt, pattern]
 tools:
   Read:
     allow: true
     args:
-      file_path: {type: str, required: true, denies: '(^|/)(\.env|\.ssh|\.aws|id_rsa)'}
+      file_path:
+        <<: &project_read
+          type: str
+          within: [$cwd]
+          outside: [~/.ssh, ~/.aws, ~/.env, $cwd/.ssh, $cwd/.aws, $cwd/.env]
+          denies: '(^|/)(\.env|\.ssh|\.aws|id_rsa)'
+        required: true
       "*": {}
-  Glob: {allow: true}
-  Grep: {allow: true}
+  Glob:
+    allow: true
+    args:
+      path: *project_read
+      pattern: {type: str, required: true, denies: '^([/\\~]|[A-Za-z]:)|\.\.'}
+      "*": {}
+  Grep:
+    allow: true
+    args:
+      path: *project_read
+      glob: {type: str, denies: '^([/\\~]|[A-Za-z]:)|\.\.'}
+      "*": {}
   TodoWrite: {allow: true}
   WebSearch: {allow: true}
   Write:
     allow: true
     args:
-      file_path: {type: str, required: true, within: [/home/you/src]}
+      file_path: &project_write
+        type: str
+        required: true
+        within: [$cwd]
+        outside: [$cwd/.git, $cwd/.claude, $cwd/.vscode, $cwd/.envrc]
       "*": {}
   Edit:
     allow: true
     args:
-      file_path: {type: str, required: true, within: [/home/you/src]}
+      file_path: *project_write
       "*": {}
   WebFetch:
     allow: true
     args:
+      # Edit this list to match the hosts your project needs.
       url: {type: str, required: true, allow_hosts: [docs.python.org, github.com, .github.com]}
       "*": {}
   Bash:
     allow: true
+    # Bash patterns are a speed bump. Enforce filesystem access with a sandbox.
     # Strict argument list: any other field (for example a sandbox override)
     # is denied as an unexpected argument.
     args:
@@ -46,3 +70,21 @@ tools:
   "*":
     args:
       "*": {denies: 'AKIA[0-9A-Z]{16}'}
+cases:
+  - {tool: Bash, args: {command: git status}, expect: allow}
+  - {tool: Bash, args: {command: rm -rf /}, expect: deny}
+  - {tool: Grep, args: {pattern: ".", path: ~/.ssh}, expect: deny}
+  - {tool: Read, args: {file_path: ~/.ssh/id_rsa}, expect: deny}
+  - {tool: mcp__x__y, args: {}, expect: deny}
+  - {tool: Glob, args: {pattern: "**/*.py"}, expect: allow}
+  - {tool: Grep, args: {pattern: foo}, expect: allow}
+  - {tool: Write, args: {file_path: $cwd/.git/hooks/pre-commit}, expect: deny}
+  - {tool: Edit, args: {file_path: $cwd/.claude/settings.json}, expect: deny}
+  - {tool: Write, args: {file_path: $cwd/.vscode/settings.json}, expect: deny}
+  - {tool: Edit, args: {file_path: $cwd/.envrc}, expect: deny}
+  - {tool: Write, args: {file_path: $cwd/notes.txt}, expect: allow}
+  - {tool: Glob, args: {pattern: /outside/*.py}, expect: deny}
+  - {tool: Glob, args: {pattern: ../outside/*.py}, expect: deny}
+  - {tool: Grep, args: {pattern: foo, glob: ~/outside/*.py}, expect: deny}
+  - {tool: Grep, args: {pattern: foo, glob: ../outside/*.py}, expect: deny}
+  - {tool: WebFetch, args: {url: "https://example.org/"}, expect: deny}

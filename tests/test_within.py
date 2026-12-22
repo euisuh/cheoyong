@@ -79,3 +79,50 @@ def test_loader_rejects_bad_within(tmp_path, within) -> None:
     ))
     with pytest.raises(PolicyError, match="within: must be"):
         load_policy_file(policy)
+
+
+def test_matches_escapes_project_directory(tmp_path):
+    cwd = tmp_path / "work.space"
+    wall = Cheoyong(
+        [arg_rules({"read": {"path": {"matches": "^$cwd/"}}})],
+        default=Effect.ALLOW,
+    )
+    context = {"cwd": str(cwd)}
+    assert wall.check("read", {"path": str(cwd / "draft")}, context).effect is Effect.ALLOW
+    assert wall.check(
+        "read", {"path": str(tmp_path / "work-space" / "draft")}, context
+    ).effect is Effect.DENY
+    assert wall.check("read", {"path": str(cwd / "draft")}).effect is Effect.DENY
+
+
+def test_outside_checks_filesystem_identity_of_ancestors(tmp_path):
+    protected = tmp_path / ".git"
+    protected.mkdir()
+    alias = tmp_path / ".GIT"
+    if not alias.exists():
+        pytest.skip("requires a case-insensitive filesystem")
+    wall = Cheoyong([arg_rules({"Write": {"path": {"outside": [str(protected)]}}})],
+                    default=Effect.ALLOW)
+    assert wall.check("Write", {"path": str(alias / "new" / "notes.txt")}).effect is Effect.DENY
+
+
+def test_path_depth_is_bounded(root):
+    assert check(root, str(root / ("part/" * 257))).effect is Effect.DENY
+
+
+def test_approval_revalidates_coverage_of_resolved_path(root):
+    link = root / "link"
+    link.symlink_to(root / "sub", target_is_directory=True)
+
+    def approve(call, decision):
+        link.unlink()
+        link.symlink_to(root.parent / "outside", target_is_directory=True)
+        return True
+
+    from cheoyong.policies import sensitive
+
+    rules = arg_rules({"write": {"path": {"within": [str(root)]}}})
+    wall = Cheoyong([rules, sensitive(["write"])], default=Effect.ALLOW, escalate=approve)
+    result = wall.check("write", {"path": str(link / "notes")})
+    assert result.effect is Effect.DENY
+    assert "within" in result.reason

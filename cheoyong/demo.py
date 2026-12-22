@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -234,8 +236,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scenario", choices=[item.id for item in SCENARIOS])
     args = parser.parse_args(argv)
 
-    args.audit.parent.mkdir(parents=True, exist_ok=True)
-    args.audit.write_text("", encoding="utf-8")
+    try:
+        args.audit.parent.mkdir(parents=True, exist_ok=True)
+        os.close(os.open(args.audit, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except OSError as exc:
+        print(f"Cannot create demo audit log: {exc}", file=sys.stderr)
+        return 1
     wall = Cheoyong.from_file(
         str(DEMO_POLICY),
         escalate=auto_deny if args.escalate == "auto_deny" else cli_confirm,

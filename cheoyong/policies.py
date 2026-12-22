@@ -1,16 +1,18 @@
 from collections.abc import Callable, Iterable, Sequence
-from copy import deepcopy
-import fcntl
+from dataclasses import replace
 import json
 import math
 import os
 from pathlib import Path
 import re
+import tempfile
 from threading import Lock
 import time
 from typing import IO, Any
 import unicodedata
 from urllib.parse import urlsplit
+
+import idna
 
 from .types import Decision, Effect, Policy, ToolCall, match_arg_key, normalize_name
 
@@ -86,9 +88,13 @@ class FileWindowStore:
         self._lock_file: IO[str] | None = None
 
     def __enter__(self) -> "FileWindowStore":
+        try:
+            import fcntl
+        except ImportError as exc:
+            raise OSError("persistent rate limits require POSIX flock") from exc
         self._lock.acquire()
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._lock_file = open(self.path.with_suffix(".lock"), "a")  # noqa: SIM115
             fcntl.flock(self._lock_file, fcntl.LOCK_EX)
             try:
@@ -96,8 +102,16 @@ class FileWindowStore:
             except FileNotFoundError:
                 text = "{}"
             data = json.loads(text, parse_constant=_reject_constant)
-            if not isinstance(data, dict):
-                raise ValueError(f"{self.path}: not a JSON object")
+            if not isinstance(data, dict) or any(
+                not isinstance(table, dict)
+                or any(
+                    not isinstance(window, list)
+                    or any(type(ts) not in (int, float) or not math.isfinite(ts) for ts in window)
+                    for window in table.values()
+                )
+                for table in data.values()
+            ):
+                raise ValueError(f"{self.path}: malformed rate-limit state")
             self.data = data
         except BaseException:
             self._close()
@@ -107,12 +121,15 @@ class FileWindowStore:
     def __exit__(self, exc_type, *_: object) -> None:
         try:
             if exc_type is None:
-                tmp = self.path.with_suffix(".tmp")
-                with tmp.open("w", encoding="utf-8") as file:
-                    json.dump(self.data, file)
-                    file.flush()
-                    os.fsync(file.fileno())
-                os.replace(tmp, self.path)
+                fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".rate_limit-")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as file:
+                        json.dump(self.data, file)
+                        file.flush()
+                        os.fsync(file.fileno())
+                    os.replace(tmp, self.path)
+                finally:
+                    Path(tmp).unlink(missing_ok=True)
         finally:
             self._close()
 
@@ -130,6 +147,8 @@ def rate_limit(
     key: Sequence[str] = (),
     clock: Callable[[], float] | None = None,
     store: FileWindowStore | None = None,
+    *,
+    namespace: str | None = None,
 ) -> Policy:
     """Limit allowed calls per sliding window, optionally keyed by context.
 
@@ -140,13 +159,15 @@ def rate_limit(
     norm_tool = normalize_name(tool)
     if clock is None:
         clock = time.monotonic if store is None else time.time
+    key = tuple(key)
+    table_key = "rate_limit:v2:" + json.dumps((namespace, norm_tool, max_calls, per_seconds, key))
     memory: dict[Any, list[float]] = {}
     lock = Lock()
 
     def windows() -> dict[Any, list[float]]:
         if store is None:
             return memory
-        return store.data.setdefault(f"rate_limit:{norm_tool}", {})
+        return store.data.setdefault(table_key, {})
 
     def window_key(call: ToolCall) -> Any:
         parts = (call.norm_tool, *(call.context.get(name) for name in key))
@@ -156,10 +177,6 @@ def rate_limit(
         # ponytail: evicts every key of this tool per call; O(keys), fine to ~10^4.
         table = windows()
         for name in list(table):
-            if not isinstance(table[name], list) or not all(
-                type(ts) in (int, float) and math.isfinite(ts) for ts in table[name]
-            ):
-                raise ValueError(f"malformed rate-limit window {name!r}")
             table[name] = [ts for ts in table[name] if now - ts <= per_seconds]
             if not table[name]:
                 del table[name]
@@ -185,6 +202,7 @@ def rate_limit(
             now = clock()
             current(call, now).append(now)
 
+    policy.recheck = policy  # type: ignore[attr-defined]
     policy.commit = commit  # type: ignore[attr-defined]
     policy.store = store  # type: ignore[attr-defined]
     return policy
@@ -238,21 +256,24 @@ def _redact(value: Any, pattern: re.Pattern[str]) -> Any:
 _HOSTNAME = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*")
 
 
-def _host(value: str) -> str | None:
+def _host(value: str, schemes: Sequence[str] = ("http", "https")) -> str | None:
     try:
         if "://" in value:
             if "\\" in value:
                 # urlsplit reads http://evil.com\@example.com as example.com;
                 # requests and browsers treat "\" as "/" and go to evil.com.
                 return None
-            host = urlsplit(value).hostname
+            url = urlsplit(value)
+            if url.scheme not in schemes:
+                return None
+            host = url.hostname
         elif value.count("@") == 1:
             host = value.rsplit("@", 1)[1]
         else:
             host = value
         if not host or any(char.isspace() for char in host):
             return None
-        host = host.casefold().encode("idna").decode("ascii")
+        host = idna.encode(host, uts46=True, std3_rules=True).decode("ascii")
         return host if _HOSTNAME.fullmatch(host) else None
     except (UnicodeError, ValueError):
         return None
@@ -267,25 +288,62 @@ def _host_allowed(host: str, entries: tuple[str, ...]) -> bool:
     return False
 
 
-def _within(value: Any, roots: tuple[str, ...]) -> bool:
-    """True if `value` is an absolute path whose realpath is under a root.
+_MAX_PATH_DEPTH = 256
 
-    ponytail: check-then-use; a symlink swapped in after the check still wins.
-    """
-    if not isinstance(value, str) or not os.path.isabs(value):
-        return False
+
+def _resolved_path(value: Any) -> str | None:
+    """Resolve a possibly missing path, rejecting unresolved symlinks."""
+    if not isinstance(value, str) or not os.path.isabs(value) or "\x00" in value:
+        return None
     try:
+        if len(Path(value).parts) > _MAX_PATH_DEPTH + 1:
+            return None
         resolved = os.path.realpath(value)
-        # Non-strict realpath leaves a symlink in place when it cannot resolve
-        # it (loop, permission); a fully resolved path has none.
+        if len(Path(resolved).parts) > _MAX_PATH_DEPTH + 1:
+            return None
         part = resolved
         while part != os.path.dirname(part):
             if os.path.islink(part):
-                return False
+                return None
             part = os.path.dirname(part)
-        return any(os.path.commonpath([root, resolved]) == root for root in roots)
+        return os.path.normcase(resolved)
     except (OSError, ValueError):
+        return None
+
+
+def _root(value: str, context: dict[str, Any]) -> str | None:
+    if value == "$cwd" or value.startswith("$cwd/"):
+        cwd = _resolved_path(context.get("cwd"))
+        if cwd is None:
+            return None
+        value = cwd + value[4:]
+    return _resolved_path(os.path.expanduser(value))
+
+
+def _contains(root: str, path: str) -> bool:
+    try:
+        return os.path.commonpath([root, path]) == root
+    except ValueError:  # Different Windows drives.
         return False
+
+
+def _outside_root_contains(root: str, path: str) -> bool:
+    if _contains(root, path):
+        return True
+    try:
+        identity = os.stat(root)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    while True:
+        try:
+            if os.path.samestat(identity, os.stat(path)):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
 
 
 def arg_rules(rules: dict) -> Policy:
@@ -299,20 +357,24 @@ def arg_rules(rules: dict) -> Policy:
         for raw_arg, constraint in arg_map.items():
             arg = raw_arg if raw_arg == "*" else match_arg_key(raw_arg)
             item = dict(constraint)
-            if "matches" in item:
+            item["raw_arg"] = raw_arg
+            if "schemes" in item:
+                item["schemes"] = tuple(scheme.lower() for scheme in item["schemes"])
+            if "matches" in item and "$cwd" not in item["matches"]:
                 item["matches"] = re.compile(item["matches"])
             if "denies" in item:
                 item["denies"] = re.compile(item["denies"])
             if "allow_hosts" in item:
                 item["allow_hosts"] = tuple(item["allow_hosts"])
-            if "within" in item:
-                item["within"] = tuple(os.path.realpath(root) for root in item["within"])
+            for key in ("within", "outside"):
+                if key in item:
+                    item[key] = tuple(item[key])
             prepared[tool][arg] = item
 
-    def violation(call: ToolCall, arg: str, name: str, value: Any) -> Decision:
+    def violation(call: ToolCall, arg: str, name: str) -> Decision:
         return Decision(
             Effect.DENY,
-            f"{name} violation for value {value!r}",
+            f"{name} violation for argument value",
             f"arg_rules:{call.norm_tool}.{arg}",
             call.args,
         )
@@ -323,86 +385,101 @@ def arg_rules(rules: dict) -> Policy:
         raw_arg: str,
         value: Any,
         constraint: dict[str, Any],
+        replacements: dict[str, Any],
+        *,
+        final: bool,
     ) -> Decision | None:
         raw_value: Any = call.args.get(raw_arg)
-        if constraint.get("required") and value is None:
-            return violation(call, arg, "required", value)
-        if value is None and "within" in constraint and raw_arg in call.args:
-            return violation(call, arg, "within", value)  # explicit null
-        if value is None:
+        if value is None and constraint.get("required"):
+            return violation(call, arg, "required")
+        if raw_arg not in call.args:
             return None
         type_name = constraint.get("type")
         if type_name:
             expected = _TYPES[type_name]
             valid = type(value) is expected
             if not valid:
-                return violation(call, arg, "type", value)
+                return violation(call, arg, "type")
         if any(
-            key in constraint for key in ("matches", "enum", "allow_hosts", "within")
+            key in constraint for key in ("matches", "enum", "allow_hosts", "within", "outside")
         ) and (
             value != raw_value
         ):
             # The rule saw the NFKC form but the tool would get the raw form
             # (e.g. fullwidth "／workspace/" is a relative path). Refuse.
-            return violation(call, arg, "normalization", raw_value)
+            return violation(call, arg, "normalization")
         if "max_len" in constraint:
             try:
                 too_long = max(len(value), len(raw_value)) > constraint["max_len"]
             except TypeError:
                 too_long = True
             if too_long:
-                return violation(call, arg, "max_len", value)
+                return violation(call, arg, "max_len")
         if "enum" in constraint and value not in constraint["enum"]:
-            return violation(call, arg, "enum", value)
+            return violation(call, arg, "enum")
         if "matches" in constraint:
+            pattern = constraint["matches"]
+            if isinstance(pattern, str):
+                cwd = _root("$cwd", call.context)
+                if cwd is None:
+                    return violation(call, arg, "matches")
+                pattern = re.compile(pattern.replace("$cwd", re.escape(cwd)))
             strings = tuple(_strings(value))
             if any(".." in item for item in strings) or not strings or any(
-                constraint["matches"].search(item) is None for item in strings
+                pattern.search(item) is None for item in strings
             ):
-                return violation(call, arg, "matches", value)
+                return violation(call, arg, "matches")
+        path_rule = "within" in constraint or "outside" in constraint
+        if path_rule and "denies" in constraint:
+            resolved = _resolved_path(value)
+            if resolved is not None and constraint["denies"].search(resolved):
+                return violation(call, arg, "denies")
         if "denies" in constraint:
             pattern = constraint["denies"]
             if any(pattern.search(key) for key in (*_keys(value), *_keys(raw_value))):
                 # A key match always denies: redacting keys could merge them.
-                return violation(call, arg, "denies", value)
+                return violation(call, arg, "denies")
             if any(
                 pattern.search(item)
                 for item in (*_strings(value), *_strings(raw_value))
             ):
-                if constraint.get("on_violation", "deny") == "redact":
-                    args = deepcopy(call.args)
-                    args[raw_arg] = _redact(args[raw_arg], pattern)
-                    redaction = Decision(
-                        Effect.ALLOW,
-                        f"denies violation redacted value {value!r}",
-                        f"arg_rules:{call.norm_tool}.{arg}",
-                        args,
-                        rewrite_only=True,
-                    )
+                if not final and constraint.get("on_violation") == "redact":
                     value = _redact(value, pattern)
+                    replacements[raw_arg] = value
                 else:
-                    return violation(call, arg, "denies", value)
-            else:
-                redaction = None
-        else:
-            redaction = None
+                    return violation(call, arg, "denies")
         if "allow_hosts" in constraint:
             values = value if type_name == "list" else [value]
             if not values or any(not isinstance(item, str) for item in values):
-                return violation(call, arg, "allow_hosts", value)
+                return violation(call, arg, "allow_hosts")
             for item in values:
-                if type_name != "list" and (
-                    "," in item or any(char.isspace() for char in item)
+                email = "@" in item and "://" not in item
+                if "," in item or any(
+                    char.isspace() or unicodedata.category(char) == "Cc"
+                    or (email and char in '<>;"\\')
+                    for char in item
                 ):
-                    return violation(call, arg, "allow_hosts", item)
-                host = _host(item)
+                    return violation(call, arg, "allow_hosts")
+                host = _host(item, constraint.get("schemes", ("http", "https")))
                 if host is None or not _host_allowed(host, constraint["allow_hosts"]):
-                    return violation(call, arg, "allow_hosts", item)
-        if "within" in constraint and not _within(value, constraint["within"]):
-            return violation(call, arg, "within", value)
-        return redaction
+                    return violation(call, arg, "allow_hosts")
+        for key in ("within", "outside"):
+            if key in constraint:
+                if key == "within" and isinstance(value, str) and not os.path.isabs(value):
+                    return replace(
+                        violation(call, arg, key), reason="within: value must be an absolute path"
+                    )
+                resolved = _resolved_path(value)
+                roots = [_root(root, call.context) for root in constraint[key]]
+                if resolved is None or any(root is None for root in roots):
+                    return violation(call, arg, key)
+                contains = _contains if key == "within" else _outside_root_contains
+                inside = any(contains(root, resolved) for root in roots if root is not None)
+                if inside != (key == "within"):
+                    return violation(call, arg, key)
+        return None
 
-    def policy(call: ToolCall) -> Decision | None:
+    def policy(call: ToolCall, *, final: bool = False) -> Decision | None:
         raw_by_norm = {match_arg_key(key): key for key in call.args}
         values_by_norm = {match_arg_key(key): value for key, value in call.norm_args.items()}
         redaction = None
@@ -420,34 +497,82 @@ def arg_rules(rules: dict) -> Policy:
                         if constraint["denies"].search(raw_key) or constraint[
                             "denies"
                         ].search(unicodedata.normalize("NFKC", raw_key)):
-                            return violation(call, target, "denies", raw_key)
+                            return violation(call, "*", "denies")
                 if arg == "*":
                     targets = tuple(values_by_norm.items())
                 else:
                     targets = ((arg, values_by_norm.get(arg)),)
+                replacements: dict[str, Any] = {}
                 for target, value in targets:
-                    raw_arg = raw_by_norm.get(target, target)
-                    result = check_constraint(call, target, raw_arg, value, constraint)
-                    if result is not None and result.effect is Effect.DENY:
-                        return result
+                    raw_arg = raw_by_norm.get(target, constraint["raw_arg"])
+                    if arg != "*" and raw_arg != constraint["raw_arg"]:
+                        return violation(call, target, "unexpected argument")
+                    result = check_constraint(
+                        call, target, raw_arg, value, constraint, replacements, final=final
+                    )
                     if result is not None:
-                        redaction = result
-                        call = ToolCall(call.tool, result.args, call.context)
-                        values_by_norm = {
-                            match_arg_key(key): value
-                            for key, value in call.norm_args.items()
-                        }
+                        return replace(result, args=call.args | replacements)
+                if replacements:
+                    call = replace(call, args=call.args | replacements)
+                    values_by_norm = {match_arg_key(key): value for key, value in call.norm_args.items()}
+                    redaction = Decision(
+                        Effect.ALLOW,
+                        "denies violation redacted input",
+                        f"arg_rules:{call.norm_tool}.{match_arg_key(next(reversed(replacements)))}",
+                        call.args,
+                        rewrite_only=True,
+                    )
             if tool != "*" and tool in prepared and "*" not in tool_rules:
                 # Fail closed on argument smuggling: a tool with argument rules
-                # accepts only the exact argument names it lists. "TO" or a
-                # Cyrillic "tо" still hit the "to" rule above, but the tool
-                # would receive them under a different name, so deny here too.
+                # accepts only the exact argument names it lists.
                 # Add "*": {} to opt out.
                 for raw_key in call.args:
                     if raw_key not in names[tool]:
                         return violation(
-                            call, match_arg_key(raw_key), "unexpected argument", raw_key
+                            call, match_arg_key(raw_key), "unexpected argument"
                         )
         return redaction
 
+    def validate_final(call: ToolCall) -> Decision | None:
+        return policy(call, final=True)
+
+    def redact_audit(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        rulesets = (prepared.get("*", {}), prepared.get(normalize_name(tool), {}))
+
+        def matches(text: str, patterns: list[re.Pattern[str]]) -> bool:
+            normalized = unicodedata.normalize("NFKC", text)
+            return any(pattern.search(text) or pattern.search(normalized) for pattern in patterns)
+
+        def redact_value(value: Any, patterns: list[re.Pattern[str]]) -> Any:
+            if isinstance(value, str):
+                return "[REDACTED]" if matches(value, patterns) else value
+            if isinstance(value, list):
+                return [redact_value(item, patterns) for item in value]
+            if isinstance(value, dict):
+                return {
+                    key: redact_value(item, patterns)
+                    for key, item in value.items() if not matches(key, patterns)
+                }
+            return value
+
+        result = {}
+        for key, value in args.items():
+            constraints = [
+                rules[arg]
+                for rules in rulesets for arg in ("*", match_arg_key(key))
+                if arg in rules and "denies" in rules[arg]
+            ]
+            patterns = [rule["denies"] for rule in constraints]
+            if matches(key, patterns):
+                continue
+            if any("within" in rule or "outside" in rule for rule in constraints):
+                resolved = _resolved_path(value)
+                if resolved is not None and matches(resolved, patterns):
+                    result[key] = "[REDACTED]"
+                    continue
+            result[key] = redact_value(value, patterns) if patterns else value
+        return result
+
+    policy.redact_audit = redact_audit  # type: ignore[attr-defined]
+    policy.validate_final = validate_final  # type: ignore[attr-defined]
     return policy

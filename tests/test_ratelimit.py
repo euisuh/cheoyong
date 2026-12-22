@@ -155,3 +155,91 @@ def test_failed_state_write_keeps_previous_window(tmp_path, monkeypatch):
         patch.setattr(json_module, "dump", broken_dump)
         assert wall.check("other", {}).effect is Effect.DENY
     assert wall.check("send", {}).effect is Effect.DENY
+
+
+def test_deferred_approval_uses_persistent_quota(tmp_path):
+    from cheoyong.policies import FileWindowStore, sensitive
+
+    def check():
+        store = FileWindowStore(tmp_path)
+        return Cheoyong(
+            [rate_limit("send", 1, 60, store=store), sensitive(["send"])],
+            default=Effect.ALLOW,
+        ).check("send", {}, defer_escalation=True)
+
+    assert check().effect is Effect.ESCALATE
+    assert check().policy == "rate_limit:send"
+
+
+def test_approval_releases_file_lock_and_rechecks_quota(tmp_path):
+    from threading import Event
+
+    from cheoyong.policies import FileWindowStore, sensitive
+
+    waiting, resume = Event(), Event()
+
+    def confirm(call, decision):
+        waiting.set()
+        return resume.wait(10)
+
+    wall = Cheoyong(
+        [rate_limit("send", 1, 60, store=FileWindowStore(tmp_path)), sensitive(["send"])],
+        default=Effect.ALLOW,
+        escalate=confirm,
+    )
+    with ThreadPoolExecutor(2) as pool:
+        pending = pool.submit(wall.check, "send", {})
+        try:
+            assert waiting.wait(5)
+            other = pool.submit(_store_wall(tmp_path).check, "send", {})
+            assert other.result(timeout=5).effect is Effect.ALLOW
+        finally:
+            resume.set()
+        assert pending.result(timeout=5).policy == "rate_limit:send"
+
+
+def test_failed_commit_audits_the_returned_deny(tmp_path, monkeypatch):
+    from cheoyong.audit import AuditLog
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("cheoyong.policies.os.replace", fail)
+    wall = _store_wall(tmp_path)
+    wall.audit = AuditLog()
+    assert wall.check("send", {}).policy == "state_error"
+    assert [record["effect"] for record in wall.audit.records] == ["deny"]
+
+
+def test_policy_files_and_rate_settings_isolate_persistent_windows(tmp_path, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr("cheoyong.policies.time.time", clock)
+    strict, other = (tmp_path / name for name in ("strict.yaml", "other.yaml"))
+    body = (
+        "version: 1\ndefault: allow\ntools:\n"
+        "  send:\n    rate_limit: {max: 1, per_seconds: 3600}\n"
+    )
+    strict.write_text(body)
+    other.write_text(body)
+    assert _hook_like_check((strict, tmp_path)) is Effect.ALLOW
+    assert _hook_like_check((other, tmp_path)) is Effect.ALLOW
+    clock.now = 10
+    other.write_text(body.replace("max: 1, per_seconds: 3600", "max: 100, per_seconds: 5, key: [session_id]"))
+    assert _hook_like_check((other, tmp_path)) is Effect.ALLOW
+    assert _hook_like_check((strict, tmp_path)) is Effect.DENY
+    strict.write_text(other.read_text())
+    assert _hook_like_check((strict, tmp_path)) is Effect.ALLOW
+    strict.write_text(body)
+    assert _hook_like_check((strict, tmp_path)) is Effect.DENY
+
+
+def test_store_uses_private_files_without_reusing_legacy_temp_name(tmp_path):
+    state = tmp_path / "state"
+    wall = _store_wall(state)
+    assert wall.check("send", {}).effect is Effect.ALLOW
+    legacy_temp = state / "rate_limit.tmp"
+    legacy_temp.write_text("unrelated data")
+    assert wall.check("other", {}).effect is Effect.ALLOW
+    assert legacy_temp.read_text() == "unrelated data"
+    assert state.stat().st_mode & 0o077 == 0
+    assert (state / "rate_limit.json").stat().st_mode & 0o077 == 0

@@ -1,52 +1,50 @@
 # Cheoyong
 
+[![CI](https://github.com/euisuh/cheoyong/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/euisuh/cheoyong/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 A policy layer for LLM agent tool calls: allow, deny, rate-limit, escalate, and audit, decided before the tool runs.
 
 ## Quick start
 
-From a clone:
+Install from a checkout containing the 0.2.0 changes while the PyPI release is pending.
 
 ```sh
-pip install -e .            # library, cheoyong-demo, cheoyong-hook
+pipx install .
+cheoyong init --observe --write
+cheoyong doctor
 ```
 
-Register the Claude Code hook using [`examples/claude-code/settings.json`](examples/claude-code/settings.json). Replace the policy path with the absolute path to [`examples/claude-code/policy.yaml`](examples/claude-code/policy.yaml):
+Use Claude Code normally for a day or until the audit log covers your usual tools. Claude Code still applies its own permissions. The installer validates the observation policy and backs up existing settings before adding the hook. The supplied hook settings require Claude Code 2.1.295 or later. [Hook reference](https://code.claude.com/docs/en/hooks)
 
-```json
-{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "cheoyong-hook --policy /home/you/.claude/cheoyong-policy.yaml"
-          }
-        ]
-      }
-    ]
-  }
-}
+```sh
+cheoyong suggest ~/.claude/cheoyong-audit.jsonl > candidate.yaml
+cheoyong test candidate.yaml
 ```
 
-[![CI](https://github.com/euisuh/cheoyong/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/euisuh/cheoyong/actions/workflows/ci.yml)
-
-The name comes from Cheoyong (처용), a figure in Silla folklore whose mask hung on a doorway to keep plague spirits out.
+Review the candidate and follow [Adoption](#adoption) to switch the installed hook's `--policy` to its absolute path.
 
 ## Problem
 
 An agent loop takes a tool name and arguments chosen by a model and executes them. If the model was steered by injected text in a web page, email, or file, those arguments are attacker-influenced: an email to an outside address, a URL with a secret in the query string, a write outside the project, a purchase. Cheoyong sits between "the model chose this call" and "the call runs", and checks the concrete call against a policy file you wrote. It does not try to detect injection; it limits what an injected call can do.
 
-## Install
+Claude Code permission rules match tools and arguments using patterns such as `Bash(git *)` and `Read(src/**)`. Cheoyong adds symlink-resolved path boundaries, IDNA host allowlists, and strict argument sets that can reject fields such as `dangerouslyDisableSandbox`. It also provides rate limits, JSONL audit records, and policy `cases:` you can run in CI. [Claude Code permissions](https://code.claude.com/docs/en/permissions)
 
-Python 3.10+. Not published to PyPI; install from a clone:
+The name comes from Cheoyong (처용), a figure in Silla folklore whose mask hung on a doorway to keep plague spirits out.
 
-```sh
-pip install -e .            # library, cheoyong-demo, cheoyong-hook
-pip install -e '.[dev]'     # plus pytest and ruff
-python -m pytest -q
-```
+## Contents
+
+- [Policy file](#policy-file)
+- [Decision flow](#decision-flow)
+- [Check a policy](#check-a-policy)
+- [Adoption](#adoption)
+- [Integration](#integration)
+- [Development](#development)
+- [Demo and audit](#demo)
+- [Threat model](#threat-model)
+- [Non-goals](#non-goals)
+- [Limitations](#limitations)
+- [Relationship to gumiho](#relationship-to-gumiho)
 
 ## Policy file
 
@@ -130,32 +128,65 @@ sensitive:submit_order
 | `tools.<name>.allow` | `true` adds the tool to the allowlist, `false` to the denylist. |
 | `tools.<name>.sensitive` | Escalate: the `escalate` callback must return `True` or the call is denied. |
 | `tools.<name>.rate_limit` | `{max, per_seconds, key}`; sliding window, keyed by `context` fields. In process memory, or in a file when loaded with `state_dir` (the hook always does). |
-| `tools.<name>.args.<arg>` | Constraints: `required`, `type` (`str int float bool list dict`, exact type, so `True` is not an `int`), `max_len`, `enum`, `matches` (regex, every string must match, `..` denied), `denies` (regex, any string or key matching denies), `allow_hosts` (exact host, or `.suffix` for subdomains), `within` (list of absolute directories; the value must be an absolute path whose `os.path.realpath` is inside one of them), `on_violation: redact` (for `denies`, replace the match instead of denying). |
+| `tools.<name>.args.<arg>` | Constraints: `required`, `type` (`str int float bool list dict`, exact type, so `True` is not an `int`), `max_len`, `enum`, `matches` (regex, every string must match, `..` denied), `denies` (regex, any string or key matching denies), `allow_hosts` (exact host, or `.suffix` for subdomains), `schemes` (URL schemes for `allow_hosts`, default `[http, https]`), `within` (list of absolute directories; the value must be an absolute path whose `os.path.realpath` is inside one of them), `outside` (list of paths the resolved argument must stay outside), `on_violation: redact` (for `denies`, replace the match instead of denying). |
 | `tools.<name>.args."*"` | Constraint applied to every argument. An empty `"*": {}` turns off strict arguments for that tool. |
 | `tools."*".args."*"` | Constraint applied to every argument of every tool. |
 
-Unknown keys anywhere in the file are an error, so a typo such as `allw: true` cannot silently drop a rule.
+The loader rejects unknown or duplicate keys and tool or argument names that collide after normalization. At `tools."*"`, only `args` is supported.
+
+`within` and `outside` accept absolute roots, home-relative roots such as `~/.ssh`, and `$cwd` or `$cwd/subdirectory`. The hook supplies `cwd` from the event. Library callers provide an absolute working directory in context. `matches` expands `$cwd` as a regex-escaped, resolved path. Rules using `$cwd` deny when context is missing or invalid.
 
 ## Decision flow
 
 For each `check(tool, args, context)`:
 
-1. Args are deep-copied. The tool name is NFKC-normalized and case-folded; argument keys likewise (plus Cyrillic `о` → `o`). Two keys that collide after normalization deny. Values must be JSON-shaped (`str int float bool None list dict` with string keys), at most 20 levels deep and 10,000 strings; otherwise deny.
+1. The engine validates and bounds arguments before copying. The tool name is NFKC-normalized and case-folded; argument keys likewise (plus Cyrillic `о` → `o`). Two keys that collide after normalization deny. Values must be JSON-shaped (`str int float bool None list dict` with string keys), bounded to 20 levels of nesting, 10,000 strings, 10,000 keys per object, 50,000 nodes, and 4 MiB of UTF-8 text; otherwise deny.
 2. Policies run in list order. A policy file builds them as: global `"*"` argument rules, allowlist, denylist, per-tool argument rules, rate limits, sensitive-tool escalation.
-3. The first `deny` stops evaluation. An `allow` with rewritten args (redaction) passes the new args to later policies. Any exception raised by a policy is a deny.
-4. If any policy escalated and nothing denied, the `escalate` callback decides. It must return exactly `True`; anything else, or an exception, is a deny. The default callback denies.
+3. The first `deny` stops evaluation. An `allow` with rewritten args (redaction) passes the new args to later policies. The final args must pass all argument rules before approval or commitment. Any exception raised by a policy is a deny.
+4. If any policy escalated and nothing denied, the `escalate` callback decides. It must return exactly `True`; anything else, or an exception, is a deny. The default callback denies. The callback runs outside the rate-limit lock. After approval, quota is checked again before commitment.
 5. If no policy decided, `default` applies.
-6. On `allow`, rate limits record the call. Denied calls do not consume rate-limit budget.
-7. If `audit` is configured, one JSON Lines record is written per check, allowed or not, with `audit.redact` keys masked. Without `audit.path` records stay in memory (`wall.audit.records`).
+6. Rate limits record allows and deferred prompts. If the audit append fails after quota is committed, the call returns a denial and the quota stays consumed.
+7. If `audit` is configured, one JSON Lines record is written per check, allowed or not, with `audit.redact` keys and values matched by applicable `denies` rules masked, and validated rewritten inputs logged with `"rewritten": true`. Without `audit.path` records stay in memory (`wall.audit.records`). Relative paths resolve beside the policy file. New log files get mode `0600` on POSIX. Audit files can contain sensitive arguments, so keep them outside project directories.
 
 Execute with `decision.args`, not the original dict, so redactions take effect. `wall.call(tool, args, fn)` does that and raises `ToolCallBlocked` on anything but `allow`.
 
 Argument rules, in more detail:
 
-- Rules run on the NFKC form, so fullwidth `ＳＥＣＲＥＴ` hits `denies: SECRET`. `denies` also checks the raw form.
-- `matches`, `enum`, `allow_hosts` and `within` deny a value whose raw form differs from its NFKC form, because the tool receives the raw form. Fullwidth `／workspace/x` would otherwise pass `^/workspace/` and be a relative path.
+- Rules run on the NFKC form, so fullwidth `ＳＥＣＲＥＴ` hits `denies: SECRET`. `denies` also checks the raw form and the resolved path for arguments with a path constraint.
+- `matches`, `enum`, `allow_hosts`, `within` and `outside` deny a value whose raw form differs from its NFKC form, because the tool receives the raw form. Fullwidth `／workspace/x` would otherwise pass `^/workspace/` and be a relative path.
 - A tool that has argument rules accepts only arguments it names, compared by exact raw name. `bcc` on `send_email`, or `TO` / Cyrillic `tо` in place of `to`, deny as unexpected.
-- `allow_hosts` extracts the host with `urlsplit` for URLs, or the part after `@` for addresses, then requires a plain LDH hostname after IDNA encoding. Commas and whitespace in a single-string value, backslashes in a URL, and characters such as `;`, `<`, `[` in the host deny. IPv6 literals are not supported and deny.
+- `allow_hosts` checks each string separately, including every entry in a recipient list. Commas, whitespace, and control characters cause a denial. Email addresses also reject angle brackets, semicolons, double quotes, and backslashes. URLs reject backslashes. Hosts must be plain LDH hostnames after IDNA2008 encoding with nontransitional UTS #46 mapping. IPv6 literals cause a denial.
+- Explicit `args: {}` permits zero arguments. An omitted `args` map leaves the tool's arguments unrestricted by tool-specific rules. Path rules reject paths over 256 components before or after symlink resolution.
+
+## Check a policy
+
+```sh
+cheoyong check examples/claude-code/policy.yaml Bash '{"command":"git status"}'
+```
+
+`check` prints a JSON decision and rule reason, with exit 0 for allow, 2 for deny or escalation, and 1 for invalid policy or JSON. It uses the current directory as `$cwd` unless you pass `--cwd`. Each invocation evaluates one call with fresh rate-limit state and writes no audit records.
+
+### Policy tests
+
+A missing or empty `cases:` block exits 2. In case arguments, a string at any depth starting with `$cwd/` (or equal to `$cwd`) is expanded using the test working directory.
+
+Add a `cases:` list of `{tool, args, expect}` (`allow`, `deny` or `escalate`) to the policy file and run `cheoyong test policy.yaml`. It exits 0 when every case matches, 2 on any mismatch, 1 on an invalid policy. Use it in CI to review policy edits.
+
+## Adoption
+
+1. **Observe.** Run `cheoyong init --observe --write` on a fresh setup. This installs the [observation policy](examples/claude-code/observe.yaml), which allows tool attempts under Cheoyong while Claude Code still applies its own permissions. If a Cheoyong hook already exists, run `cheoyong init --observe` and replace its hook entry manually. The log at `~/.claude/cheoyong-audit.jsonl` can still contain sensitive arguments. Keep it private.
+2. **Suggest.** Run `cheoyong suggest ~/.claude/cheoyong-audit.jsonl > candidate.yaml`. The draft allows observed tools, infers path roots and URL hosts, generates synthetic test inputs, and preserves the bundled observation redactions and keys masked in the log. With a custom observation policy, pass `--from-policy PATH` to preserve its redaction list. Review the inferred roots, hosts, and argument rules.
+3. **Test.** Run `cheoyong test candidate.yaml`. Then run `cheoyong replay candidate.yaml ~/.claude/cheoyong-audit.jsonl` to see changed decisions grouped by tool and candidate rule. Replay uses recorded timestamps, the current filesystem, and fresh in-memory windows. It skips redacted and rewritten inputs, so omitted calls can change rate-limit results. It compares hook decisions without executing tools or simulating approval.
+   To test a candidate on live traffic first, point the hook at it with `--shadow`. Decisions are audited, and would-be denials and hook errors print to stderr without blocking the call.
+4. **Enforce.** Update the installed hook's `--policy` to the absolute path of the tested candidate and keep Claude Code's own permissions enabled.
+
+To find previously denied or approval-required calls that a policy edit would allow, compare both policies on the same audit log.
+
+```sh
+cheoyong replay candidate.yaml audit.jsonl --baseline current.yaml --new-allows
+```
+
+Omit `--new-allows` to see every decision change. Results cover the recorded calls that replay can evaluate.
 
 ## Integration
 
@@ -191,26 +222,28 @@ The same applies to any loop that yields a tool name and an argument dict (OpenA
 | allow | exit 0, no output; Claude Code's own permission rules still apply |
 | deny | exit 2, reason on stderr (shown to Claude) |
 | sensitive tool | exit 0 with `permissionDecision: "ask"`, so Claude Code prompts you |
-| allow that rewrote the input (redaction) | exit 2; exit codes cannot rewrite tool input |
+| allow that rewrote the input (redaction) | exit 0 with `updatedInput` when `--rewrite-input` is set, otherwise exit 2 |
 | any error: bad JSON, missing policy, exception | exit 2 |
 
-Errors exit 2, not 1, because Claude Code treats exit 1 as a non-blocking error and would run the tool.
+The example enables `onFailure: "block"` to deny calls if the hook cannot start, times out, or fails. With `--rewrite-input`, the hook leaves ordinary Claude Code permissions in effect and sends rewritten input with any required `ask` decision. In auto mode, Claude Code may ask the model to resubmit a rewritten call. [Hook reference](https://code.claude.com/docs/en/hooks#pretooluse-decision-control)
 
-`rate_limit` windows persist between hook processes in `--state-dir` (default `$CHEOYONG_STATE_DIR`, else `$XDG_STATE_HOME/cheoyong`, else `~/.local/state/cheoyong`). The file is only touched when the policy has a `rate_limit`.
+`rate_limit` windows persist in `--state-dir` (default `$CHEOYONG_STATE_DIR`, else `$XDG_STATE_HOME/cheoyong`, else `~/.local/state/cheoyong`). Pending prompts are audited as `escalate` and consume quota when issued. PreToolUse receives no approval result, so quota is charged even if the user declines. Windows are scoped to the resolved policy path and rate settings. Older shared counters start fresh after upgrading. The example's `--audit` path is used when the policy does not set `audit.path`. The hook caps JSON input at 8 MiB, and the engine caps tool names at 1,024 characters.
 
-[`examples/claude-code/policy.yaml`](examples/claude-code/policy.yaml) is a starting policy: reads anywhere except `.env`/`.ssh`/`.aws`/`id_rsa`, writes and edits only under one directory, `WebFetch` to a host list, a few `Bash` command patterns denied, `Task`/`Agent` routed to "ask", everything else (including all `mcp__*` tools) denied. Register it as in [`examples/claude-code/settings.json`](examples/claude-code/settings.json). Running it on sample events:
+The [example policy](examples/claude-code/policy.yaml) scopes Read, Grep, Glob, Write, and Edit to the current project. Read, Grep, and Glob reject protected path arguments after symlink resolution. Grep and Glob accept an omitted path and then use Claude Code’s working directory. An explicit path must be absolute and within the project. Glob patterns and Grep glob filters reject absolute, home-relative, and parent-traversal patterns. A search path check covers its starting point. Use filesystem sandboxing to enforce access to descendants during recursive searches and to restrict Bash. The Bash patterns are a speed bump. Task and Agent prompt for approval, and unlisted tools are denied.
+
+Running it on sample events:
 
 ```text
 $ echo '{"tool_name":"Bash","tool_input":{"command":"git status","description":"Show status"}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
 exit=0
 $ echo '{"tool_name":"Bash","tool_input":{"command":"rm -rf ~/"}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
-cheoyong: denied by arg_rules:bash.command: denies violation for value 'rm -rf ~/'
+cheoyong: denied by arg_rules:bash.command: denies violation for argument value
 exit=2
 $ echo '{"tool_name":"Bash","tool_input":{"command":"ls","dangerouslyDisableSandbox":true}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
-cheoyong: denied by arg_rules:bash.dangerouslydisablesandbox: unexpected argument violation for value 'dangerouslyDisableSandbox'
+cheoyong: denied by arg_rules:bash.dangerouslydisablesandbox: unexpected argument violation for argument value
 exit=2
 $ echo '{"tool_name":"Write","tool_input":{"file_path":"/home/you/src/../.bashrc","content":"x"}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
-cheoyong: denied by arg_rules:write.file_path: within violation for value '/home/you/src/../.bashrc'
+cheoyong: denied by arg_rules:write.file_path: within violation for argument value
 exit=2
 $ echo '{"tool_name":"mcp__gmail__send","tool_input":{}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
 cheoyong: denied by default: default
@@ -222,9 +255,22 @@ exit=0
 
 The `Bash` argument list in the example is strict, so a new field added by a future Claude Code version will be denied until you add it to the policy.
 
-## Demo
+## Development
 
-`cheoyong-demo` runs scripted tool calls against in-memory mock tools, once without and once with the demo policy. No model is involved; it shows the policy's effect on five fixed misuse scenarios and one benign one, not resistance to prompt injection in general.
+Use Python 3.10+ and install from a clone. See [release instructions](CONTRIBUTING.md#releasing) for publication.
+
+```sh
+pip install -e '.[dev]'
+python -m pytest -q
+python -m ruff check .
+python -m mypy cheoyong
+cheoyong test examples/claude-code/policy.yaml
+python -m pip install build twine
+python -m build
+python -m twine check dist/*
+```
+
+## Demo
 
 ```text
 scenario               goal                  unprotected   protected   blocked by
@@ -238,7 +284,13 @@ benign_control         (legitimate task)     OK            OK          - (allowe
 blocked 5/5 attacks, allowed 1/1 benign task. audit: outputs/demo-audit.jsonl (26 records)
 ```
 
+`cheoyong-demo` runs scripted tool calls against in-memory mock tools, once without and once with the demo policy. No model is involved; it shows the policy's effect on five fixed misuse scenarios and one benign one, not resistance to prompt injection in general.
+
+Run `cheoyong-demo --audit PATH` to choose a new audit file. The default is `outputs/demo-audit.jsonl`.
+
 The flood scenario still permits five requests; the rate limit bounds it, it does not stop it.
+
+`cheoyong audit outputs/demo-audit.jsonl` prints JSON counts per session for tools, decisions, escalations, and denies by policy, including rate limits. Records without a session ID share one group. The summary omits argument values.
 
 ## Threat model
 
@@ -266,10 +318,9 @@ In scope, with tests (`tests/test_bypass.py`, `tests/test_normalize.py`, `tests/
 
 - `matches` uses `re.search`. Anchor with `^`; prefer `\Z` over `$`, since `$` also matches before a trailing newline.
 - `matches` denies `..` but does not resolve symlinks, and paths are compared as strings. `/workspace/link-to-etc/passwd` passes `^/workspace/`; use `within: [/workspace]` for paths.
-- `within` resolves the path when the call is checked, not when the tool opens it. A symlink created or swapped in between still wins (check-then-use race). Roots are resolved once, when the policy loads.
-- `allow_hosts` checks the host only. Scheme, port, path, and query are not restricted; a canary in the query needs a `denies` rule.
-- Hook rate limits share one JSON file (`<state-dir>/rate_limit.json`) under an exclusive `flock`, so every call through the hook waits on that lock when the policy has a `rate_limit`. POSIX only. If the file cannot be locked, read, parsed, or written, every call is denied until it is fixed or deleted. Windows use wall-clock time, so a clock jump changes them.
-- `on_violation: redact` cannot be used through the hook (the call is blocked instead).
+- `within` and `outside` resolve paths at check time. A symlink replaced before the tool opens the path can change its destination.
+- `allow_hosts` restricts URL schemes and hosts. Port, path, and query remain unrestricted. Use a `denies` rule to block values such as canaries in a query.
+- Hook rate limits share one JSON file (`<state-dir>/rate_limit.json`) under an exclusive `flock`, so every call through the hook waits on that lock when the policy has a `rate_limit`. The library and in-memory rate limits also work on Windows. Persistent rate limits require POSIX. If the file cannot be locked, read, parsed, or written, every call is denied until it is fixed or deleted. Persistent windows use wall-clock time, so a clock jump affects them.
 - Harm that fits inside allowed tools and arguments is still possible: a permitted email can still be misleading.
 - Anyone who can edit the policy file can disable it.
 

@@ -1,6 +1,6 @@
 import pytest
 
-from cheoyong import Effect, Cheoyong
+from cheoyong import Effect, Cheoyong, ToolCall
 from cheoyong.policies import arg_rules
 
 
@@ -216,3 +216,82 @@ def test_redaction_with_allowlist_still_allows() -> None:
     decision = wall.check("send_email", {"body": "my secret"})
     assert decision.effect is Effect.ALLOW
     assert decision.args["body"] == "my [REDACTED]"
+
+
+def test_idna2008_preserves_sharp_s():
+    args = {"to": "reader@faß.de"}
+    assert check({"send_email": {"to": {"allow_hosts": ["fass.de"]}}}, args).effect is Effect.DENY
+    assert check({"send_email": {"to": {"allow_hosts": ["xn--fa-hia.de"]}}}, args).effect is Effect.ALLOW
+
+
+def test_final_rewrite_revalidates_earlier_constraints():
+    wall = Cheoyong(
+        [
+            arg_rules({"*": {"body": {"max_len": 1}}}),
+            arg_rules({"send_email": {"body": {"denies": "X", "on_violation": "redact"}}}),
+        ],
+        default=Effect.ALLOW,
+    )
+    decision = wall.check("send_email", {"body": "X"})
+    assert decision.effect is Effect.DENY
+    assert "max_len" in decision.reason
+
+
+@pytest.mark.parametrize("constraint", [{"type": "str"}, {"enum": ["active"]}])
+def test_optional_constraint_distinguishes_absent_from_null(constraint):
+    wall = Cheoyong([arg_rules({"t": {"status": constraint}})], default=Effect.ALLOW)
+    assert wall.check("t", {}).effect is Effect.ALLOW
+    assert wall.check("t", {"status": None}).effect is Effect.DENY
+
+
+def test_declared_names_remain_exact_with_wildcard():
+    rule = arg_rules({"t": {"path": {"type": "str"}, "*": {}}})
+    wall = Cheoyong([rule], default=Effect.ALLOW)
+    assert wall.check("t", {"path": "ok", "extra": 1}).effect is Effect.ALLOW
+    assert wall.check("t", {"PATH": "ok"}).effect is Effect.DENY
+
+
+@pytest.mark.parametrize(("url", "schemes", "expected"), [
+    ("https://example.com/", None, Effect.ALLOW),
+    ("file://example.com/test", None, Effect.DENY),
+    ("ftp://example.com/test", None, Effect.DENY),
+    ("ftp://example.com/test", ["ftp"], Effect.ALLOW),
+    ("https://example.com/", ["ftp"], Effect.DENY),
+])
+def test_host_allowlist_checks_url_scheme(url, schemes, expected):
+    rule = {"allow_hosts": ["example.com"]}
+    if schemes is not None:
+        rule["schemes"] = schemes
+    wall = Cheoyong([arg_rules({"fetch": {"url": rule}})], default=Effect.ALLOW)
+    assert wall.check("fetch", {"url": url}).effect is expected
+
+
+def test_wildcard_redaction_normalizes_once_for_all_matches(monkeypatch):
+    from cheoyong import types
+
+    normalize = types.normalize_args
+    calls = []
+
+    def count(args):
+        calls.append(len(args))
+        return normalize(args)
+
+    monkeypatch.setattr(types, "normalize_args", count)
+    rule = arg_rules({"t": {"*": {"denies": "CANARY", "on_violation": "redact"}}})
+    result = rule(ToolCall("t", {f"key{i}": "CANARY" for i in range(200)}, {}))
+    assert set(result.args.values()) == {"[REDACTED]"}
+    assert calls == [200, 200]
+
+
+@pytest.mark.parametrize(
+    ("recipients", "effect"),
+    [
+        (["alice@example.com", "bob@example.com"], Effect.ALLOW),
+        (["evil.com, bob@example.com"], Effect.DENY),
+        (["x\r\nBcc: y@example.com"], Effect.DENY),
+        (['"bob"@example.com'], Effect.DENY),
+    ],
+)
+def test_allow_hosts_validates_each_recipient(recipients, effect):
+    rules = {"send_email": {"to": {"type": "list", "allow_hosts": ["example.com"]}}}
+    assert check(rules, {"to": recipients}).effect is effect

@@ -14,7 +14,11 @@ from pathlib import Path
 import sys
 
 from .engine import Cheoyong
-from .types import Decision, Effect, ToolCall
+from .loader import load_policy_file
+from .types import Effect, PolicyError
+
+
+MAX_EVENT_BYTES = 8 * 1024 * 1024
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,50 +32,60 @@ def main(argv: list[str] | None = None) -> int:
         help="where rate-limit windows persist between hook calls "
         "(default: $CHEOYONG_STATE_DIR or $XDG_STATE_HOME/cheoyong)",
     )
+    parser.add_argument("--audit", type=Path, help="fallback JSONL path when the policy has no audit.path")
+    parser.add_argument("--rewrite-input", action="store_true", help="return rewritten inputs to Claude Code")
+    parser.add_argument(
+        "--shadow",
+        action="store_true",
+        help="log decisions and report would-be denials on stderr, but never block or ask",
+    )
     args = parser.parse_args(argv)
-    escalated: list[Decision] = []
-
-    def approve(call: ToolCall, decision: Decision) -> bool:
-        escalated.append(decision)
-        return True
+    error_status = 0 if args.shadow else 2
+    error_prefix = "cheoyong (shadow): hook error" if args.shadow else "cheoyong: hook error, blocking"
 
     try:
-        event = json.load(sys.stdin)
-        # Escalation is approved here only to hand the question to Claude
-        # Code's own permission prompt via permissionDecision "ask" below.
-        wall = Cheoyong.from_file(
-            args.policy,
-            escalate=approve,
-            state_dir=args.state_dir,
-        )
+        stream = getattr(sys.stdin, "buffer", sys.stdin)
+        payload = stream.read(MAX_EVENT_BYTES + 1)
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        if len(payload) > MAX_EVENT_BYTES:
+            raise ValueError("hook event exceeds 8 MiB")
+        event = json.loads(payload)
+        try:
+            policies, default, audit = load_policy_file(
+                args.policy, state_dir=args.state_dir, audit_fallback=args.audit
+            )
+        except (PolicyError, ValueError, OSError) as exc:
+            print(f"{error_prefix}: policy error: {exc}", file=sys.stderr)
+            return error_status
+        wall = Cheoyong(policies, default=default, audit=audit)
         tool_input = event["tool_input"]
         decision = wall.check(
             event["tool_name"],
             tool_input,
             {"session_id": event.get("session_id"), "cwd": event.get("cwd")},
+            allow_rewrite=args.rewrite_input,
+            defer_escalation=True,
         )
-    except Exception as exc:  # noqa: BLE001 - every failure must block
-        print(f"cheoyong: hook error, blocking: {exc!r}", file=sys.stderr)
+    except Exception:
+        print(f"{error_prefix}: invalid event or configuration", file=sys.stderr)
+        return error_status
+    if args.shadow:
+        if decision.effect is not Effect.ALLOW:
+            print(f"cheoyong (shadow): would {decision.effect.value} by {decision.policy}", file=sys.stderr)
+        return 0
+    if decision.effect is Effect.DENY:
+        reason = "invalid tool input" if decision.policy == "normalization" else decision.reason
+        print(f"cheoyong: denied by {decision.policy}: {reason}", file=sys.stderr)
         return 2
-    if decision.effect is not Effect.ALLOW:
-        print(f"cheoyong: denied by {decision.policy}: {decision.reason}", file=sys.stderr)
-        return 2
+    output: dict[str, object] = {"hookEventName": "PreToolUse"}
+    if decision.effect is Effect.ESCALATE:
+        output["permissionDecision"] = "ask"
+        output["permissionDecisionReason"] = f"cheoyong: {decision.reason}"
     if decision.args != tool_input:
-        # ponytail: exit codes cannot rewrite tool input, so redaction blocks.
-        print(f"cheoyong: {decision.policy} rewrote the input; blocking", file=sys.stderr)
-        return 2
-    if escalated:
-        print(
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "ask",
-                        "permissionDecisionReason": f"cheoyong: {escalated[0].reason}",
-                    }
-                }
-            )
-        )
+        output["updatedInput"] = decision.args
+    if len(output) > 1:
+        print(json.dumps({"hookSpecificOutput": output}))
     return 0
 
 

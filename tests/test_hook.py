@@ -108,3 +108,133 @@ def test_corrupt_rate_limit_state_blocks(monkeypatch, capsys, tmp_path) -> None:
     (tmp_path / "rate_limit.json").write_text("{not json")
     monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="ls")))
     assert main(["--policy", str(policy), "--state-dir", str(tmp_path)]) == 2
+
+
+@pytest.mark.parametrize("tool", ["Grep", "Glob"])
+def test_project_search_denies_private_path(monkeypatch, capsys, tmp_path, tool):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for path in ("~/.ssh", str(tmp_path / ".ssh")):
+        payload = json.loads(event(tool, path=path, pattern="example"))
+        code, _, err = run(monkeypatch, capsys, json.dumps({**payload, "cwd": str(tmp_path)}))
+        assert code == 2
+        assert f"arg_rules:{tool.casefold()}.path" in err
+
+
+@pytest.mark.parametrize("directory", [".ssh", ".ssh-fixture"])
+def test_project_read_denies_symlink_to_private_path(monkeypatch, capsys, tmp_path, directory):
+    protected = tmp_path / directory
+    protected.mkdir()
+    target = protected / "fixture.txt"
+    target.write_text("fixture")
+    alias = tmp_path / "alias.txt"
+    alias.symlink_to(target)
+    payload = json.loads(event("Read", file_path=str(alias)))
+    assert run(monkeypatch, capsys, json.dumps({**payload, "cwd": str(tmp_path)}))[0] == 2
+
+
+def test_write_uses_project_cwd(monkeypatch, capsys, tmp_path):
+    payload = json.loads(event("Write", file_path=str(tmp_path / "draft.txt"), content="test"))
+    assert run(monkeypatch, capsys, json.dumps({**payload, "cwd": str(tmp_path)}))[0] == 0
+    assert run(monkeypatch, capsys, json.dumps(payload))[0] == 2
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_opt_in_rewrites_and_preserves_pending_approval(
+    monkeypatch, capsys, tmp_path, sensitive
+):
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        RATE_POLICY
+        + f"    sensitive: {str(sensitive).lower()}\n"
+        + "    args:\n      command: {denies: FIXTURE, on_violation: redact}\n"
+    )
+    audit = tmp_path / "log.jsonl"
+    flags = ["--policy", str(policy), "--state-dir", str(tmp_path), "--audit", str(audit)]
+
+    def invoke(*extra):
+        monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="echo FIXTURE")))
+        code = main([*flags, *extra])
+        return code, capsys.readouterr()
+
+    assert invoke()[0] == 2
+    for _ in range(2):
+        code, output = invoke("--rewrite-input")
+        assert code == 0
+        result = json.loads(output.out)["hookSpecificOutput"]
+        assert result["updatedInput"] == {"command": "echo [REDACTED]"}
+        assert result.get("permissionDecision") == ("ask" if sensitive else None)
+    # Deferred prompts consume quota, so the third attempt is rate limited either way.
+    assert invoke("--rewrite-input")[0] == 2
+    records = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert records[0]["effect"] == "deny"
+    assert records[1]["effect"] == ("escalate" if sensitive else "allow")
+    assert records[-1]["policy"].startswith("rate_limit")
+    assert records[1]["approved"] is None
+    assert "FIXTURE" not in audit.read_text()
+
+
+def test_example_settings_hook_subprocess(tmp_path):
+    import shlex
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    example = Path(__file__).resolve().parents[1] / "examples/claude-code"
+    settings = json.loads((example / "settings.json").read_text())
+    hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]
+    command = shlex.split(hook["command"])
+    assert hook["onFailure"] == "block"
+    assert command[0].endswith("/cheoyong-hook")
+    command[command.index("--policy") + 1] = str(example / "policy.yaml")
+    command[command.index("--audit") + 1] = str(tmp_path / "audit.jsonl")
+    argv = [sys.executable, "-m", "cheoyong.hook", *command[1:], "--state-dir", str(tmp_path)]
+    for tool, args, status in (
+        ("Glob", {"pattern": "**/*.py"}, 0),
+        ("Write", {"file_path": str(tmp_path / ".git" / "hooks" / "pre-commit")}, 2),
+        ("Agent", {}, 0),
+    ):
+        payload = {**json.loads(event(tool, **args)), "cwd": str(tmp_path)}
+        result = subprocess.run(argv, input=json.dumps(payload), text=True, capture_output=True)
+        assert result.returncode == status
+        if tool == "Agent":
+            assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask"
+        else:
+            assert result.stdout == ""
+        if status == 2:
+            assert "denied by arg_rules:write.file_path" in result.stderr
+        else:
+            assert result.stderr == ""
+
+
+def test_hook_caps_bytes_before_decoding(monkeypatch, capsys):
+    monkeypatch.setattr("cheoyong.hook.MAX_EVENT_BYTES", 16)
+    code, stdout, stderr = run(monkeypatch, capsys, event("Read", file_path="/demo"))
+    assert code == 2 and not stdout and "hook error, blocking" in stderr
+
+
+def test_hook_denies_oversized_tool_name(monkeypatch, capsys):
+    from cheoyong.types import MAX_TOOL_NAME_LENGTH
+
+    code, _, stderr = run(monkeypatch, capsys, event("x" * (MAX_TOOL_NAME_LENGTH + 1)))
+    assert code == 2 and "normalization" in stderr
+
+
+def test_shadow_mode_reports_but_never_blocks(monkeypatch, capsys, tmp_path) -> None:
+    audit = tmp_path / "a.jsonl"
+    monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="rm -rf /")))
+    code = main(["--policy", POLICY, "--shadow", "--audit", str(audit), "--state-dir", str(tmp_path)])
+    out = capsys.readouterr()
+    assert (code, out.out) == (0, "")
+    assert "would deny" in out.err
+    assert json.loads(audit.read_text().splitlines()[0])["effect"] == "deny"
+
+
+@pytest.mark.parametrize(("flags", "status"), [([], 2), (["--shadow"], 0)])
+def test_policy_error_names_invalid_key(monkeypatch, capsys, tmp_path, flags, status):
+    policy = tmp_path / "policy.yaml"
+    policy.write_text("version: 1\ndefault: deny\ntools: {Bash: {bogus: true}}\n")
+    monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="ls")))
+    assert main(["--policy", str(policy), *flags]) == status
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "policy error: tools.Bash.bogus: unknown key" in captured.err

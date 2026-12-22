@@ -115,3 +115,78 @@ def test_record_is_written_when_escalation_resolves():
     assert len(audit.records) == 1
     assert audit.records[0]["escalated"] is True
     assert audit.records[0]["approved"] is False
+
+
+def test_large_audit_record_uses_one_append(tmp_path, monkeypatch):
+    import os
+
+    append = os.write
+    sizes = []
+
+    def observe(fd, data):
+        sizes.append(len(data))
+        return append(fd, data)
+
+    monkeypatch.setattr(os, "write", observe)
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    cheoyong.Cheoyong([], default=Effect.ALLOW, audit=audit).check(
+        "write", {"content": "x" * 24_000}
+    )
+    assert len(sizes) == 1
+    assert sizes[0] > 8192
+
+
+def test_invalid_tool_name_is_audited_as_normalization_deny():
+    audit = AuditLog()
+    wall = cheoyong.Cheoyong([], default=Effect.ALLOW, audit=audit)
+    assert wall.check(1, {}).policy == "normalization"
+    assert audit.records[0]["effect"] == "deny"
+
+
+def test_audit_logs_only_final_rewritten_args():
+    from cheoyong.policies import arg_rules
+
+    audit = AuditLog(redact=["private"])
+    rule = arg_rules({"write": {"*": {"denies": "CANARY", "on_violation": "redact"}}})
+    wall = cheoyong.Cheoyong([rule], default=Effect.ALLOW, audit=audit)
+    args = {"title": "CANARY", "body": ["CANARY"], "private": "other"}
+    assert wall.check("write", args).effect is Effect.ALLOW
+    assert audit.records[0]["rewritten"] is True
+    assert audit.records[0]["args"] == {
+        "title": "[REDACTED]", "body": ["[REDACTED]"], "private": "<redacted>"
+    }
+    assert args["body"] == ["CANARY"]
+
+
+def test_denied_url_and_nested_keys_are_redacted_from_jsonl(tmp_path):
+    from cheoyong.engine import Cheoyong
+
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "version: 1\ndefault: allow\naudit: {path: audit.jsonl}\n"
+        "tools: {'*': {args: {'*': {denies: 'fixture-[a-z]+'}}}}\n"
+    )
+    wall = Cheoyong.from_file(str(policy))
+    for args in (
+        {"url": "https://example.org/?token=fixture-value"},
+        {"payload": [{"fixture-nested": "nested-key-value"}]},
+        {"fixture-key": "top-key-value"},
+    ):
+        assert wall.check("WebFetch", args).effect is Effect.DENY
+    log = (tmp_path / "audit.jsonl").read_text()
+    assert "fixture-" not in log and "key-value" not in log
+    assert json.loads(log.splitlines()[0])["args"] == {"url": "[REDACTED]"}
+
+
+def test_denied_call_retains_rewritten_args_in_audit(tmp_path):
+    from cheoyong import Cheoyong, Effect
+
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "version: 1\ndefault: allow\naudit: {}\ntools:\n  send_email:\n    args:\n"
+        "      body: {denies: SECRET, on_violation: redact}\n"
+        "      to: {allow_hosts: [example.com]}\n"
+    )
+    wall = Cheoyong.from_file(str(policy))
+    assert wall.check("send_email", {"body": "SECRET", "to": "a@invalid.test"}).effect is Effect.DENY
+    assert wall.audit.records[0]["args"] == {"body": "[REDACTED]", "to": "a@invalid.test"}
