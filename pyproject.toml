@@ -9,9 +9,11 @@ description = "Policy enforcement between an LLM agent and its tools"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
-dependencies = ["pyyaml>=6"]
+classifiers = ["Operating System :: OS Independent", "Typing :: Typed"]
+dependencies = ["pyyaml>=6", "idna>=3.7"]
 
 [project.scripts]
+cheoyong = "cheoyong.__main__:main"
 cheoyong-demo = "cheoyong.demo:main"
 cheoyong-hook = "cheoyong.hook:main"
 

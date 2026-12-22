@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -254,3 +255,33 @@ def test_json_and_yaml_load_identically(tmp_path: Path) -> None:
             json_decision.effect,
             json_decision.policy,
         )
+
+
+@pytest.mark.parametrize(
+    ("name", "source", "reason"),
+    [
+        ("p.yaml", "version: 1\ndefault: deny\ndefault: allow\n", "duplicate"),
+        ("p.json", '{"version":1,"default":"deny","default":"allow"}', "duplicate"),
+        ("p.yaml", "version: 1\ndefault: deny\ntools: {Read: {}, read: {}}", "ambiguous tool"),
+        ("p.yaml", "version: 1\ndefault: deny\ntools: {x: {args: {to: {}, tо: {}}}}", "ambiguous argument"),
+        ("p.yaml", "version: 1\ndefault: deny\ntools: {'*': {allow: false}}", r"tools\.\*\.allow"),
+    ],
+)
+def test_ambiguous_policies_are_rejected(tmp_path, name, source, reason):
+    policy = tmp_path / name
+    policy.write_text(source, encoding="utf-8")
+    with pytest.raises(PolicyError, match=reason):
+        load_policy_file(policy)
+
+
+def test_relative_audit_belongs_to_policy_directory(monkeypatch, tmp_path):
+    config = tmp_path / "config"
+    config.mkdir()
+    policy = write_yaml(config, {**BASE, "audit": {"path": "audit.jsonl"}})
+    monkeypatch.chdir(tmp_path)
+    Cheoyong.from_file(str(policy)).check("tool", {})
+    audit = config / "audit.jsonl"
+    assert json.loads(audit.read_text())["effect"] == "deny"
+    assert not (tmp_path / "audit.jsonl").exists()
+    if os.name == "posix":
+        assert audit.stat().st_mode & 0o777 == 0o600

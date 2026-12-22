@@ -1,27 +1,42 @@
 # Example Cheoyong policy for Claude Code's PreToolUse hook.
-# Replace /home/you/src/ with the directory Claude may write to.
+# File paths are scoped to the working directory reported by Claude Code.
 # Unlisted tools (including every mcp__* tool) are denied by `default: deny`.
 version: 1
 default: deny
+audit:
+  redact: [content, old_string, new_string, command, prompt, pattern]
 tools:
   Read:
     allow: true
     args:
-      file_path: {type: str, required: true, denies: '(^|/)(\.env|\.ssh|\.aws|id_rsa)'}
+      file_path: &project_read
+        type: str
+        required: true
+        within: [$cwd]
+        outside: [~/.ssh, ~/.aws, ~/.env, $cwd/.ssh, $cwd/.aws, $cwd/.env]
+        denies: '(^|/)(\.env|\.ssh|\.aws|id_rsa)'
       "*": {}
-  Glob: {allow: true}
-  Grep: {allow: true}
+  Glob:
+    allow: true
+    args:
+      path: *project_read
+      "*": {}
+  Grep:
+    allow: true
+    args:
+      path: *project_read
+      "*": {}
   TodoWrite: {allow: true}
   WebSearch: {allow: true}
   Write:
     allow: true
     args:
-      file_path: {type: str, required: true, within: [/home/you/src]}
+      file_path: {type: str, required: true, within: [$cwd]}
       "*": {}
   Edit:
     allow: true
     args:
-      file_path: {type: str, required: true, within: [/home/you/src]}
+      file_path: {type: str, required: true, within: [$cwd]}
       "*": {}
   WebFetch:
     allow: true
@@ -30,6 +45,7 @@ tools:
       "*": {}
   Bash:
     allow: true
+    # Bash patterns are a speed bump. Enforce filesystem access with a sandbox.
     # Strict argument list: any other field (for example a sandbox override)
     # is denied as an unexpected argument.
     args:

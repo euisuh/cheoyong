@@ -115,3 +115,22 @@ def test_record_is_written_when_escalation_resolves():
     assert len(audit.records) == 1
     assert audit.records[0]["escalated"] is True
     assert audit.records[0]["approved"] is False
+
+
+def test_large_audit_record_uses_one_append(tmp_path, monkeypatch):
+    import os
+
+    append = os.write
+    sizes = []
+
+    def observe(fd, data):
+        sizes.append(len(data))
+        return append(fd, data)
+
+    monkeypatch.setattr(os, "write", observe)
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    cheoyong.Cheoyong([], default=Effect.ALLOW, audit=audit).check(
+        "write", {"content": "x" * 24_000}
+    )
+    assert len(sizes) == 1
+    assert sizes[0] > 8192

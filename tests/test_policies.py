@@ -216,3 +216,22 @@ def test_redaction_with_allowlist_still_allows() -> None:
     decision = wall.check("send_email", {"body": "my secret"})
     assert decision.effect is Effect.ALLOW
     assert decision.args["body"] == "my [REDACTED]"
+
+
+def test_idna2008_preserves_sharp_s():
+    args = {"to": "reader@faß.de"}
+    assert check({"send_email": {"to": {"allow_hosts": ["fass.de"]}}}, args).effect is Effect.DENY
+    assert check({"send_email": {"to": {"allow_hosts": ["xn--fa-hia.de"]}}}, args).effect is Effect.ALLOW
+
+
+def test_final_rewrite_revalidates_earlier_constraints():
+    wall = Cheoyong(
+        [
+            arg_rules({"*": {"body": {"max_len": 1}}}),
+            arg_rules({"send_email": {"body": {"denies": "X", "on_violation": "redact"}}}),
+        ],
+        default=Effect.ALLOW,
+    )
+    decision = wall.check("send_email", {"body": "X"})
+    assert decision.effect is Effect.DENY
+    assert "max_len" in decision.reason

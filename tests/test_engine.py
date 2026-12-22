@@ -69,3 +69,11 @@ def test_call_blocks_function_execution() -> None:
 def test_wildcard_lists_match_every_tool() -> None:
     assert Cheoyong([tool_allowlist(["*"])], default=Effect.DENY).check("any", {}).effect is Effect.ALLOW
     assert Cheoyong([tool_denylist(["*"])], default=Effect.ALLOW).check("any", {}).effect is Effect.DENY
+
+
+def test_invalid_arguments_are_denied_before_copy():
+    wall = Cheoyong([], default=Effect.ALLOW)
+    nested = []
+    nested.append(nested)
+    for args in (["a"], {"x": nested}, {"x": [0] * 50_000}, {"x": "한" * 1_500_000}):
+        assert wall.check("x", args).effect is Effect.DENY

@@ -17,6 +17,7 @@ from .types import (
     Policy,
     ToolCall,
     ToolCallBlocked,
+    bound_args,
 )
 
 
@@ -89,10 +90,13 @@ class Cheoyong:
         tool: str,
         args: dict[str, Any],
         context: dict[str, Any] | None = None,
+        *,
+        allow_rewrite: bool = True,
+        defer_escalation: bool = False,
     ) -> Decision:
         try:
             with self._commit_lock:
-                return self._check(tool, args, context)
+                return self._check(tool, args, context, allow_rewrite, defer_escalation)
         except (OSError, ValueError) as exc:
             # Rate-limit state could not be locked, read, or saved: fail closed.
             return Decision(Effect.DENY, f"state_error: {exc!r}", "state_error", args)
@@ -102,10 +106,12 @@ class Cheoyong:
         tool: str,
         args: dict[str, Any],
         context: dict[str, Any] | None,
+        allow_rewrite: bool,
+        defer_escalation: bool,
     ) -> Decision:
         started = perf_counter()
-        copied_args = deepcopy(args)
-        incoming_args = deepcopy(copied_args)
+        incoming_args: dict[str, Any] = {}
+        rewritten = False
         copied_context = dict(context or {})
         decision: Decision | None = None
         error: str | None = None
@@ -113,10 +119,13 @@ class Cheoyong:
         approved: bool | None = None
         try:
             try:
-                call = ToolCall(tool, copied_args, copied_context)
+                bound_args(args)
+                incoming_args = args
+                call = ToolCall(tool, args, copied_context)
+                call = replace(call, args=deepcopy(args))
             except NormalizationError as exc:
                 decision = Decision(
-                    Effect.DENY, str(exc), "normalization", copied_args
+                    Effect.DENY, str(exc), "normalization", {}
                 )
                 return decision
             decided: Decision | None = None
@@ -128,6 +137,7 @@ class Cheoyong:
                     result = policy(call)
                     if result is None:
                         continue
+                    rewritten |= call.args != result.args
                     call = replace(call, args=result.args)
                     if result.effect is Effect.DENY:
                         decided = result
@@ -152,8 +162,23 @@ class Cheoyong:
             if decided is not None and decided.effect is Effect.DENY:
                 decision = decided
                 return decision
+            if rewritten:
+                for policy in self.policies:
+                    validate = getattr(policy, "validate_final", None)
+                    if validate is not None and (failure := validate(call)) is not None:
+                        decision = failure
+                        return decision
+                if not allow_rewrite:
+                    decision = Decision(
+                        Effect.DENY, "rewrote the input; blocking",
+                        rewrite.policy if rewrite else "rewrite", call.args,
+                    )
+                    return decision
             if escalation is not None:
                 escalation = replace(escalation, args=call.args)
+                if defer_escalation:
+                    decision = escalation
+                    return decision
                 try:
                     approved = self.escalate(call, escalation) is True
                     decision = replace(
@@ -178,6 +203,7 @@ class Cheoyong:
                 )
             if decision.effect is not Effect.ALLOW:
                 return decision
+            decision = replace(decision, args=call.args)
             try:
                 for policy in self.policies:
                     commit = getattr(policy, "commit", None)
@@ -203,7 +229,7 @@ class Cheoyong:
                         ),
                         "cheoyong_version": __version__,
                         "tool": tool,
-                        "args": incoming_args,
+                        "args": {} if rewritten else incoming_args,
                         "context": copied_context,
                         "effect": decision.effect.value,
                         "reason": decision.reason,

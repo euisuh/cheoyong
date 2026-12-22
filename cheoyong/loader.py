@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -21,7 +22,7 @@ from .policies import (
     tool_allowlist,
     tool_denylist,
 )
-from .types import Effect, Policy, PolicyError
+from .types import Effect, Policy, PolicyError, match_arg_key, normalize_name
 
 
 _TOP_KEYS = {"version", "default", "audit", "tools"}
@@ -36,6 +37,7 @@ _ARG_KEYS = {
     "allow_hosts",
     "on_violation",
     "within",
+    "outside",
 }
 _RATE_KEYS = {"max", "per_seconds", "key"}
 _AUDIT_KEYS = {"path", "redact"}
@@ -83,15 +85,21 @@ def _validate_constraint(value: Any, path: str) -> dict[str, Any]:
         )
     ):
         raise _error(f"{path}.allow_hosts", "must be a list of non-empty strings")
-    if "within" in constraint and (
-        not isinstance(constraint["within"], list)
-        or not constraint["within"]
-        or any(
-            not isinstance(root, str) or not os.path.isabs(root)
-            for root in constraint["within"]
-        )
-    ):
-        raise _error(f"{path}.within", "must be a non-empty list of absolute paths")
+    for key in ("within", "outside"):
+        if key in constraint and (
+            not isinstance(constraint[key], list)
+            or not constraint[key]
+            or any(
+                not isinstance(root, str)
+                or not (
+                    os.path.isabs(os.path.expanduser(root))
+                    or root == "$cwd"
+                    or root.startswith("$cwd/")
+                )
+                for root in constraint[key]
+            )
+        ):
+            raise _error(f"{path}.{key}", "must be a non-empty list of absolute paths or $cwd roots")
     if "enum" in constraint and not isinstance(constraint["enum"], list):
         raise _error(f"{path}.enum", "must be a list")
     if "required" in constraint and not isinstance(constraint["required"], bool):
@@ -108,9 +116,14 @@ def _validate_constraint(value: Any, path: str) -> dict[str, Any]:
 def _validate_args(value: Any, path: str) -> dict[str, dict[str, Any]]:
     args = _mapping(value, path)
     validated = {}
+    normalized = set()
     for name, constraint in args.items():
         if not isinstance(name, str):
             raise _error(f"{path}.{name}", "argument name must be a string")
+        key = match_arg_key(name)
+        if key in normalized or (key == "*" and name != "*"):
+            raise _error(f"{path}.{name}", "ambiguous argument name")
+        normalized.add(key)
         validated[name] = _validate_constraint(constraint, f"{path}.{name}")
     return validated
 
@@ -125,6 +138,7 @@ def _validate_rate(value: Any, path: str) -> dict[str, Any]:
         isinstance(per_seconds, bool)
         or not isinstance(per_seconds, (int, float))
         or per_seconds <= 0
+        or (isinstance(per_seconds, float) and not math.isfinite(per_seconds))
     ):
         raise _error(f"{path}.per_seconds", "must be a positive number")
     key = rate.get("key", [])
@@ -144,13 +158,30 @@ def _validate_audit(value: Any) -> dict[str, Any]:
     return audit
 
 
+def _unique_pairs(pairs: list[tuple[Any, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if not isinstance(key, str):
+            raise _error("$", "mapping keys must be strings")
+        if key in result:
+            raise _error("$", f"duplicate mapping key {key!r}")
+        result[key] = value
+    return result
+
+
+class _UniqueLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        self.flatten_mapping(node)
+        return _unique_pairs(self.construct_pairs(node, deep=deep))
+
+
 def _load(path: Path) -> dict[str, Any]:
     try:
         with path.open(encoding="utf-8") as file:
             data = (
-                json.load(file)
+                json.load(file, object_pairs_hook=_unique_pairs)
                 if path.suffix.casefold() == ".json"
-                else yaml.safe_load(file)
+                else yaml.load(file, Loader=_UniqueLoader)
             )
     except (OSError, UnicodeError, json.JSONDecodeError, yaml.YAMLError) as exc:
         raise _error("$", f"cannot load policy: {exc}") from exc
@@ -163,7 +194,8 @@ def _named(policy: Policy, name: str) -> Policy:
 
 
 def load_policy_file(
-    path: str | Path, state_dir: str | Path | None = None
+    path: str | Path, state_dir: str | Path | None = None,
+    *, audit_fallback: str | Path | None = None, audit_enabled: bool = True
 ) -> tuple[list[Policy], Effect, AuditLog | None]:
     """Load and fully validate a policy file before returning any policies.
 
@@ -184,10 +216,17 @@ def load_policy_file(
 
     tools = _mapping(data.get("tools", {}), "tools")
     validated: dict[str, dict[str, Any]] = {}
+    normalized = set()
     for name, raw_block in tools.items():
         if not isinstance(name, str):
             raise _error(f"tools.{name}", "tool name must be a string")
+        key = normalize_name(name)
+        if key in normalized or (key == "*" and name != "*"):
+            raise _error(f"tools.{name}", "ambiguous tool name")
+        normalized.add(key)
         block = _mapping(raw_block, f"tools.{name}")
+        if name == "*":
+            _reject_unknown(block, {"args"}, "tools.*")
         _reject_unknown(block, _TOOL_KEYS, f"tools.{name}")
         if "allow" in block and not isinstance(block["allow"], bool):
             raise _error(f"tools.{name}.allow", "must be a boolean")
@@ -264,8 +303,12 @@ def load_policy_file(
             _named(sensitive(sensitive_tools), f"sensitive:{','.join(sensitive_tools)}")
         )
 
+    if audit_config is not None and "path" in audit_config:
+        audit_config = {**audit_config, "path": Path(path).absolute().parent / audit_config["path"]}
+    if audit_fallback is not None and "path" not in (audit_config or {}):
+        audit_config = {**(audit_config or {}), "path": audit_fallback}
     try:
-        audit = AuditLog(**audit_config) if audit_config is not None else None
+        audit = AuditLog(**audit_config) if audit_enabled and audit_config is not None else None
     except OSError as exc:
         raise _error("audit.path", f"cannot open audit log: {exc}") from exc
     return policies, Effect(data["default"]), audit

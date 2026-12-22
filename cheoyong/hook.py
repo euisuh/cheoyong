@@ -14,7 +14,8 @@ from pathlib import Path
 import sys
 
 from .engine import Cheoyong
-from .types import Decision, Effect, ToolCall
+from .loader import load_policy_file
+from .types import Effect
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,50 +29,38 @@ def main(argv: list[str] | None = None) -> int:
         help="where rate-limit windows persist between hook calls "
         "(default: $CHEOYONG_STATE_DIR or $XDG_STATE_HOME/cheoyong)",
     )
+    parser.add_argument("--audit", type=Path, help="fallback JSONL path when the policy has no audit.path")
+    parser.add_argument("--rewrite-input", action="store_true", help="return rewritten inputs to Claude Code")
     args = parser.parse_args(argv)
-    escalated: list[Decision] = []
-
-    def approve(call: ToolCall, decision: Decision) -> bool:
-        escalated.append(decision)
-        return True
 
     try:
         event = json.load(sys.stdin)
-        # Escalation is approved here only to hand the question to Claude
-        # Code's own permission prompt via permissionDecision "ask" below.
-        wall = Cheoyong.from_file(
-            args.policy,
-            escalate=approve,
-            state_dir=args.state_dir,
+        policies, default, audit = load_policy_file(
+            args.policy, state_dir=args.state_dir, audit_fallback=args.audit
         )
+        wall = Cheoyong(policies, default=default, audit=audit)
         tool_input = event["tool_input"]
         decision = wall.check(
             event["tool_name"],
             tool_input,
             {"session_id": event.get("session_id"), "cwd": event.get("cwd")},
+            allow_rewrite=args.rewrite_input,
+            defer_escalation=True,
         )
     except Exception as exc:  # noqa: BLE001 - every failure must block
         print(f"cheoyong: hook error, blocking: {exc!r}", file=sys.stderr)
         return 2
-    if decision.effect is not Effect.ALLOW:
+    if decision.effect is Effect.DENY:
         print(f"cheoyong: denied by {decision.policy}: {decision.reason}", file=sys.stderr)
         return 2
+    output: dict[str, object] = {"hookEventName": "PreToolUse"}
+    if decision.effect is Effect.ESCALATE:
+        output["permissionDecision"] = "ask"
+        output["permissionDecisionReason"] = f"cheoyong: {decision.reason}"
     if decision.args != tool_input:
-        # ponytail: exit codes cannot rewrite tool input, so redaction blocks.
-        print(f"cheoyong: {decision.policy} rewrote the input; blocking", file=sys.stderr)
-        return 2
-    if escalated:
-        print(
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "ask",
-                        "permissionDecisionReason": f"cheoyong: {escalated[0].reason}",
-                    }
-                }
-            )
-        )
+        output["updatedInput"] = decision.args
+    if len(output) > 1:
+        print(json.dumps({"hookSpecificOutput": output}))
     return 0
 
 

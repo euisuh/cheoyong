@@ -79,3 +79,17 @@ def test_loader_rejects_bad_within(tmp_path, within) -> None:
     ))
     with pytest.raises(PolicyError, match="within: must be"):
         load_policy_file(policy)
+
+
+def test_matches_escapes_project_directory(tmp_path):
+    cwd = tmp_path / "work.space"
+    wall = Cheoyong(
+        [arg_rules({"read": {"path": {"matches": "^$cwd/"}}})],
+        default=Effect.ALLOW,
+    )
+    context = {"cwd": str(cwd)}
+    assert wall.check("read", {"path": str(cwd / "draft")}, context).effect is Effect.ALLOW
+    assert wall.check(
+        "read", {"path": str(tmp_path / "work-space" / "draft")}, context
+    ).effect is Effect.DENY
+    assert wall.check("read", {"path": str(cwd / "draft")}).effect is Effect.DENY

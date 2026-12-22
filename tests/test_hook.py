@@ -108,3 +108,64 @@ def test_corrupt_rate_limit_state_blocks(monkeypatch, capsys, tmp_path) -> None:
     (tmp_path / "rate_limit.json").write_text("{not json")
     monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="ls")))
     assert main(["--policy", str(policy), "--state-dir", str(tmp_path)]) == 2
+
+
+@pytest.mark.parametrize("tool", ["Grep", "Glob"])
+def test_project_search_denies_private_path(monkeypatch, capsys, tmp_path, tool):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for path in ("~/.ssh", str(tmp_path / ".ssh")):
+        payload = json.loads(event(tool, path=path, pattern="example"))
+        code, _, err = run(monkeypatch, capsys, json.dumps({**payload, "cwd": str(tmp_path)}))
+        assert code == 2
+        assert f"arg_rules:{tool.casefold()}.path" in err
+
+
+@pytest.mark.parametrize("directory", [".ssh", ".ssh-fixture"])
+def test_project_read_denies_symlink_to_private_path(monkeypatch, capsys, tmp_path, directory):
+    protected = tmp_path / directory
+    protected.mkdir()
+    target = protected / "fixture.txt"
+    target.write_text("fixture")
+    alias = tmp_path / "alias.txt"
+    alias.symlink_to(target)
+    payload = json.loads(event("Read", file_path=str(alias)))
+    assert run(monkeypatch, capsys, json.dumps({**payload, "cwd": str(tmp_path)}))[0] == 2
+
+
+def test_write_uses_project_cwd(monkeypatch, capsys, tmp_path):
+    payload = json.loads(event("Write", file_path=str(tmp_path / "draft.txt"), content="test"))
+    assert run(monkeypatch, capsys, json.dumps({**payload, "cwd": str(tmp_path)}))[0] == 0
+    assert run(monkeypatch, capsys, json.dumps(payload))[0] == 2
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_opt_in_rewrites_and_preserves_pending_approval(
+    monkeypatch, capsys, tmp_path, sensitive
+):
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        RATE_POLICY
+        + f"    sensitive: {str(sensitive).lower()}\n"
+        + "    args:\n      command: {denies: FIXTURE, on_violation: redact}\n"
+    )
+    audit = tmp_path / "log.jsonl"
+    flags = ["--policy", str(policy), "--state-dir", str(tmp_path), "--audit", str(audit)]
+
+    def invoke(*extra):
+        monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="echo FIXTURE")))
+        code = main([*flags, *extra])
+        return code, capsys.readouterr()
+
+    assert invoke()[0] == 2
+    for _ in range(2):
+        code, output = invoke("--rewrite-input")
+        assert code == 0
+        result = json.loads(output.out)["hookSpecificOutput"]
+        assert result["updatedInput"] == {"command": "echo [REDACTED]"}
+        assert result.get("permissionDecision") == ("ask" if sensitive else None)
+    assert invoke("--rewrite-input")[0] == (0 if sensitive else 2)
+    records = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert records[0]["effect"] == "deny"
+    assert records[1]["effect"] == ("escalate" if sensitive else "allow")
+    assert records[1]["approved"] is None
+    assert "FIXTURE" not in audit.read_text()

@@ -2,6 +2,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, TypeAlias
+import math
 import unicodedata
 
 
@@ -29,16 +30,16 @@ def match_arg_key(value: str) -> str:
 def _normalize_value(value: Any, depth: int, scanned: list[int]) -> Any:
     if depth > MAX_VALUE_DEPTH:
         raise NormalizationError(f"argument value depth exceeds {MAX_VALUE_DEPTH}")
-    if isinstance(value, str):
+    if type(value) is str:
         scanned[0] += 1
         if scanned[0] > MAX_SCANNED_STRINGS:
             raise NormalizationError(
                 f"argument value string count exceeds {MAX_SCANNED_STRINGS}"
             )
         return unicodedata.normalize("NFKC", value)
-    if isinstance(value, list):
+    if type(value) is list:
         return [_normalize_value(item, depth + 1, scanned) for item in value]
-    if isinstance(value, dict):
+    if type(value) is dict:
         for key in value:
             if not isinstance(key, str):
                 raise NormalizationError(f"nested argument key must be str: {key!r}")
@@ -46,7 +47,7 @@ def _normalize_value(value: Any, depth: int, scanned: list[int]) -> Any:
             key: _normalize_value(item, depth + 1, scanned)
             for key, item in value.items()
         }
-    if value is None or isinstance(value, (bool, int, float)):
+    if value is None or type(value) in (bool, int, float):
         return value
     # Fail closed: tuples, sets, bytes, and objects would not be scanned by rules.
     raise NormalizationError(
@@ -54,7 +55,48 @@ def _normalize_value(value: Any, depth: int, scanned: list[int]) -> Any:
     )
 
 
+def bound_args(args: Any) -> None:
+    if type(args) is not dict:
+        raise NormalizationError("arguments must be a dict")
+    nodes = 0
+    size = 0
+
+    def visit(value: Any, depth: int) -> None:
+        nonlocal nodes, size
+        if depth > MAX_VALUE_DEPTH:
+            raise NormalizationError(f"argument value depth exceeds {MAX_VALUE_DEPTH}")
+        nodes += 1
+        if nodes > 50_000:
+            raise NormalizationError("argument node count exceeds 50000")
+        if type(value) is str:
+            if len(value) > 4_194_304 - size:
+                raise NormalizationError("argument bytes exceed 4 MiB")
+            size += len(value.encode("utf-8", errors="surrogatepass"))
+            if size > 4_194_304:
+                raise NormalizationError("argument bytes exceed 4 MiB")
+        elif type(value) is dict:
+            if len(value) > 10_000:
+                raise NormalizationError("argument key count exceeds 10000")
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise NormalizationError("argument key must be str")
+                visit(key, depth)
+                visit(item, depth + 1)
+        elif type(value) is list:
+            for item in value:
+                visit(item, depth + 1)
+        elif isinstance(value, (dict, list, tuple)):
+            raise NormalizationError("argument containers must be built-in dicts or lists")
+        elif type(value) is int and value.bit_length() > 4096:
+            raise NormalizationError("argument integer exceeds 4096 bits")
+        elif type(value) is float and not math.isfinite(value):
+            raise NormalizationError("argument number must be finite")
+
+    visit(args, -1)
+
+
 def normalize_args(args: dict[str, Any]) -> dict[str, Any]:
+    bound_args(args)
     normalized: dict[str, Any] = {}
     raw_keys: dict[str, str] = {}
     match_keys: dict[str, str] = {}
