@@ -163,6 +163,10 @@ cheoyong check examples/claude-code/policy.yaml Bash '{"command":"git status"}'
 
 `check` prints a JSON decision and rule reason, with exit 0 for allow, 2 for deny or escalation, and 1 for invalid policy or JSON. It uses the current directory as `$cwd` unless you pass `--cwd`. Each invocation evaluates one call with fresh rate-limit state and writes no audit records.
 
+### Suggest a policy from traffic
+
+Run the hook with an allow-by-default policy and `--audit`, then `cheoyong suggest audit.jsonl > policy.yaml`. The draft denies by default, allows each tool seen allowed, narrows absolute-path arguments to their common directory and URL arguments to the hosts seen, and adds `cases:` from real calls. Redacted arguments stay unconstrained. Review it, then confirm with `cheoyong test`.
+
 ### Policy tests
 
 A missing or empty `cases:` block exits 2. In case arguments, a top-level string starting with `$cwd/` (or equal to `$cwd`) is expanded using the test working directory.

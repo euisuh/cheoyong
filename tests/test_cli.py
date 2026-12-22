@@ -78,3 +78,22 @@ def test_audit_summarizes_without_printing_arguments(tmp_path, capsys):
     assert first["effects"] == {"deny": 1, "escalate": 1, "escalated": 1}
     assert first["denies_by_policy"] == {"rate_limit:write": 1}
     assert second["session_id"] == "B"
+
+
+def test_suggest_drafts_policy_that_passes_its_own_cases(tmp_path, capsys):
+    log = tmp_path / "audit.jsonl"
+    rows = [
+        {"tool": "Read", "effect": "allow", "args": {"file_path": "/p/src/a.py"}},
+        {"tool": "Read", "effect": "allow", "args": {"file_path": "/p/src/b/c.py"}},
+        {"tool": "Read", "effect": "deny", "args": {"file_path": "/etc/passwd"}},
+        {"tool": "WebFetch", "effect": "allow", "args": {"url": "https://docs.python.org/3/"}},
+        {"tool": "Bash", "effect": "allow", "args": {"command": "<redacted>"}},
+    ]
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert main(["suggest", str(log)]) == 0
+    out = capsys.readouterr().out
+    assert "/p/src" in out and "docs.python.org" in out and "/etc" not in out
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(out)
+    assert main(["test", str(policy)]) == 0
+    assert main(["check", str(policy), "Read", '{"file_path": "/etc/passwd"}']) == 2

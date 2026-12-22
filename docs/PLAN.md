@@ -1,6 +1,6 @@
 # cheoyong — Implementation Plan (v1)
 
-Status: plan of record. Version 0.1.0 target. Written 2026-08-19.
+Status: historical (v1 plan, superseded by the README and CHANGELOG). Version 0.1.0 target. Written 2026-08-19.
 Execution model: each milestone below is a self-contained task intended to be
 handed to a one-shot `codex "..."` invocation by an executor with no memory of
 prior context. Review is done separately against the acceptance criteria.

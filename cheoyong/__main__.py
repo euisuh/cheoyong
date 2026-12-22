@@ -4,10 +4,13 @@ import argparse
 from collections import Counter
 import json
 import os
+from urllib.parse import urlsplit
 from pathlib import Path
 import shlex
 import shutil
 import sys
+
+import yaml
 
 from . import __version__
 from .engine import Cheoyong
@@ -116,10 +119,56 @@ def _audit(path: Path) -> int:
     return 0
 
 
+def _suggest(path: Path) -> int:
+    """Draft a deny-by-default policy from the allowed calls in an audit log."""
+    seen: dict[str, list[dict]] = {}
+    try:
+        with path.open(encoding="utf-8") as file:
+            for number, line in enumerate(file, 1):
+                try:
+                    record = json.loads(line)
+                    tool, effect, args = record["tool"], record["effect"], record["args"]
+                    if not isinstance(args, dict) or (tool is not None and not isinstance(tool, str)):
+                        raise ValueError("invalid record")
+                except (ValueError, KeyError, TypeError):
+                    print(f"{path}:{number}: invalid audit record", file=sys.stderr)
+                    return 1
+                if effect == "allow" and tool:
+                    seen.setdefault(tool, []).append(args)
+    except (OSError, UnicodeError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    tools: dict[str, dict] = {}
+    cases: list[dict] = []
+    for tool, calls in sorted(seen.items()):
+        rules: dict[str, dict] = {}
+        for key in sorted({k for call in calls for k in call}):
+            values = [call[key] for call in calls if key in call]
+            # Redacted values carry no information; leave that key unconstrained.
+            if not all(isinstance(v, str) and v != "<redacted>" for v in values):
+                continue
+            if all(os.path.isabs(v) for v in values):
+                root = os.path.commonpath([os.path.dirname(v) for v in values])
+                if root != os.path.sep:
+                    rules[key] = {"type": "str", "within": [root]}
+            elif all(v.startswith(("http://", "https://")) for v in values):
+                hosts = sorted({urlsplit(v).hostname or "" for v in values})
+                if all(hosts):
+                    rules[key] = {"type": "str", "allow_hosts": hosts}
+        tools[tool] = {"allow": True, **({"args": {**rules, "*": {}}} if rules else {})}
+        cases.append({"tool": tool, "args": calls[0], "expect": "allow"})
+    cases.append({"tool": "unseen_tool", "args": {}, "expect": "deny"})
+    sys.stdout.write("# Drafted from audit traffic. Review before enforcing.\n")
+    sys.stdout.write(yaml.safe_dump(
+        {"version": 1, "default": "deny", "tools": tools, "cases": cases}, sort_keys=False
+    ))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="cheoyong")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("command", choices=["check", "test", "init", "audit"])
+    parser.add_argument("command", choices=["check", "test", "init", "audit", "suggest"])
     parser.add_argument("path", nargs="?", type=Path, help="policy or audit log path")
     parser.add_argument("tool", nargs="?")
     parser.add_argument("args", nargs="?", help="tool arguments as JSON")
@@ -133,6 +182,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"{args.command} needs a path")
     if args.command == "audit":
         return _audit(args.path)
+    if args.command == "suggest":
+        return _suggest(args.path)
     if args.command == "test":
         return _run_cases(args.path, args.cwd)
     if args.tool is None or args.args is None:

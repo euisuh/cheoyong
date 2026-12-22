@@ -163,10 +163,12 @@ def test_opt_in_rewrites_and_preserves_pending_approval(
         result = json.loads(output.out)["hookSpecificOutput"]
         assert result["updatedInput"] == {"command": "echo [REDACTED]"}
         assert result.get("permissionDecision") == ("ask" if sensitive else None)
-    assert invoke("--rewrite-input")[0] == (0 if sensitive else 2)
+    # Deferred prompts consume quota, so the third attempt is rate limited either way.
+    assert invoke("--rewrite-input")[0] == 2
     records = [json.loads(line) for line in audit.read_text().splitlines()]
     assert records[0]["effect"] == "deny"
     assert records[1]["effect"] == ("escalate" if sensitive else "allow")
+    assert records[-1]["policy"].startswith("rate_limit")
     assert records[1]["approved"] is None
     assert "FIXTURE" not in audit.read_text()
 
