@@ -281,3 +281,17 @@ def test_wildcard_redaction_normalizes_once_for_all_matches(monkeypatch):
     result = rule(ToolCall("t", {f"key{i}": "CANARY" for i in range(200)}, {}))
     assert set(result.args.values()) == {"[REDACTED]"}
     assert calls == [200, 200]
+
+
+@pytest.mark.parametrize(
+    ("recipients", "effect"),
+    [
+        (["alice@example.com", "bob@example.com"], Effect.ALLOW),
+        (["evil.com, bob@example.com"], Effect.DENY),
+        (["x\r\nBcc: y@example.com"], Effect.DENY),
+        (['"bob"@example.com'], Effect.DENY),
+    ],
+)
+def test_allow_hosts_validates_each_recipient(recipients, effect):
+    rules = {"send_email": {"to": {"type": "list", "allow_hosts": ["example.com"]}}}
+    assert check(rules, {"to": recipients}).effect is effect

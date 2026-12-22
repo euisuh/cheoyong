@@ -50,11 +50,19 @@ jobs:
         with:
           name: distributions
           path: dist/
-      - run: python -m pip install twine ".[dev]"
+      - name: Install the release wheel
+        run: |
+          wheels=(dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python -m pip install twine "${wheels[0]}[dev]"
       - run: python -m ruff check .
       - run: python -m mypy cheoyong
-      - run: python -m pytest -q
-      - run: cheoyong test examples/claude-code/policy.yaml
+      - name: Test the installed wheel outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m pytest -q "$GITHUB_WORKSPACE/tests"
+          cheoyong test "$GITHUB_WORKSPACE/examples/claude-code/policy.yaml" --cwd "$GITHUB_WORKSPACE"
+          cheoyong-demo
       - run: python -m twine check dist/*
 
   pypi:

@@ -1,17 +1,28 @@
 # Cheoyong
 
 [![CI](https://github.com/euisuh/cheoyong/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/euisuh/cheoyong/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 A policy layer for LLM agent tool calls: allow, deny, rate-limit, escalate, and audit, decided before the tool runs.
 
 ## Quick start
 
+Install from a checkout containing the 0.2.0 changes while the PyPI release is pending.
+
 ```sh
-pipx install git+https://github.com/euisuh/cheoyong
-cheoyong init --write
+pipx install .
+cheoyong init --observe --write
+cheoyong doctor
 ```
 
-The install command uses the Git repository. `cheoyong init --write` creates `~/.claude/cheoyong-policy.yaml` if absent, backs up existing settings to `settings.json.bak`, and installs a `PreToolUse` hook if none of its commands already invokes `cheoyong-hook`. Run `cheoyong init` to print the hook block for manual installation. The supplied fail-closed settings require Claude Code 2.1.295 or later. [Hook reference](https://code.claude.com/docs/en/hooks)
+Use Claude Code normally for a day or until the audit log covers your usual tools. Claude Code still applies its own permissions. The installer validates the observation policy and backs up existing settings before adding the hook. The supplied hook settings require Claude Code 2.1.295 or later. [Hook reference](https://code.claude.com/docs/en/hooks)
+
+```sh
+cheoyong suggest ~/.claude/cheoyong-audit.jsonl > candidate.yaml
+cheoyong test candidate.yaml
+```
+
+Review the candidate and follow [Adoption](#adoption) to switch the installed hook's `--policy` to its absolute path.
 
 ## Problem
 
@@ -144,7 +155,8 @@ Argument rules, in more detail:
 - Rules run on the NFKC form, so fullwidth `ＳＥＣＲＥＴ` hits `denies: SECRET`. `denies` also checks the raw form and the resolved path for arguments with a path constraint.
 - `matches`, `enum`, `allow_hosts`, `within` and `outside` deny a value whose raw form differs from its NFKC form, because the tool receives the raw form. Fullwidth `／workspace/x` would otherwise pass `^/workspace/` and be a relative path.
 - A tool that has argument rules accepts only arguments it names, compared by exact raw name. `bcc` on `send_email`, or `TO` / Cyrillic `tо` in place of `to`, deny as unexpected.
-- `allow_hosts` extracts the host with `urlsplit` for URLs, or the part after `@` for addresses, then requires a plain LDH hostname after IDNA2008 encoding with nontransitional UTS #46 mapping. Commas and whitespace in a single-string value, backslashes in a URL, and characters such as `;`, `<`, `[` in the host deny. IPv6 literals are not supported and deny.
+- `allow_hosts` checks each string separately, including every entry in a recipient list. Commas, whitespace, and control characters cause a denial. Email addresses also reject angle brackets, semicolons, double quotes, and backslashes. URLs reject backslashes. Hosts must be plain LDH hostnames after IDNA2008 encoding with nontransitional UTS #46 mapping. IPv6 literals cause a denial.
+- Explicit `args: {}` permits zero arguments. An omitted `args` map leaves the tool's arguments unrestricted by tool-specific rules. Path rules reject paths over 256 components before or after symlink resolution.
 
 ## Check a policy
 
@@ -163,10 +175,18 @@ Add a `cases:` list of `{tool, args, expect}` (`allow`, `deny` or `escalate`) to
 ## Adoption
 
 1. **Observe.** Run `cheoyong init --observe --write` on a fresh setup. This installs the [observation policy](examples/claude-code/observe.yaml), which allows tool attempts under Cheoyong while Claude Code still applies its own permissions. If a Cheoyong hook already exists, run `cheoyong init --observe` and replace its hook entry manually. The log at `~/.claude/cheoyong-audit.jsonl` can still contain sensitive arguments. Keep it private.
-2. **Suggest.** Run `cheoyong suggest ~/.claude/cheoyong-audit.jsonl > candidate.yaml`. The draft allows observed tools, infers path roots and URL hosts, and generates synthetic test inputs. Review the inferred roots, hosts, and argument rules.
+2. **Suggest.** Run `cheoyong suggest ~/.claude/cheoyong-audit.jsonl > candidate.yaml`. The draft allows observed tools, infers path roots and URL hosts, generates synthetic test inputs, and preserves the bundled observation redactions and keys masked in the log. With a custom observation policy, pass `--from-policy PATH` to preserve its redaction list. Review the inferred roots, hosts, and argument rules.
 3. **Test.** Run `cheoyong test candidate.yaml`. Then run `cheoyong replay candidate.yaml ~/.claude/cheoyong-audit.jsonl` to see changed decisions grouped by tool and candidate rule. Replay uses recorded timestamps, the current filesystem, and fresh in-memory windows. It skips redacted and rewritten inputs, so omitted calls can change rate-limit results. It compares hook decisions without executing tools or simulating approval.
-   To test a candidate on live traffic first, point the hook at it with `--shadow`: decisions are audited and would-be denials print to stderr, but nothing is blocked.
+   To test a candidate on live traffic first, point the hook at it with `--shadow`. Decisions are audited, and would-be denials and hook errors print to stderr without blocking the call.
 4. **Enforce.** Update the installed hook's `--policy` to the absolute path of the tested candidate and keep Claude Code's own permissions enabled.
+
+To find previously denied or approval-required calls that a policy edit would allow, compare both policies on the same audit log.
+
+```sh
+cheoyong replay candidate.yaml audit.jsonl --baseline current.yaml --new-allows
+```
+
+Omit `--new-allows` to see every decision change. Results cover the recorded calls that replay can evaluate.
 
 ## Integration
 
@@ -237,7 +257,7 @@ The `Bash` argument list in the example is strict, so a new field added by a fut
 
 ## Development
 
-Use Python 3.10+ and install from a clone. For the first PyPI upload, create a pending Trusted Publisher for project `cheoyong`, repository `euisuh/cheoyong`, workflow `release.yml`, and environment `pypi`. Push the matching `cheoyong-v0.2.0` tag at the release commit. The workflow checks the version, publishes to PyPI, and attaches the distributions to a GitHub release. [Release workflow](.github/workflows/release.yml) · [PyPI pending publishers](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+Use Python 3.10+ and install from a clone. See [release instructions](CONTRIBUTING.md#releasing) for publication.
 
 ```sh
 pip install -e '.[dev]'

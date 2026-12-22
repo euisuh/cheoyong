@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import re
+import tempfile
 from threading import Lock
 import time
 from typing import IO, Any
@@ -93,7 +94,7 @@ class FileWindowStore:
             raise OSError("persistent rate limits require POSIX flock") from exc
         self._lock.acquire()
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._lock_file = open(self.path.with_suffix(".lock"), "a")  # noqa: SIM115
             fcntl.flock(self._lock_file, fcntl.LOCK_EX)
             try:
@@ -120,12 +121,15 @@ class FileWindowStore:
     def __exit__(self, exc_type, *_: object) -> None:
         try:
             if exc_type is None:
-                tmp = self.path.with_suffix(".tmp")
-                with tmp.open("w", encoding="utf-8") as file:
-                    json.dump(self.data, file)
-                    file.flush()
-                    os.fsync(file.fileno())
-                os.replace(tmp, self.path)
+                fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".rate_limit-")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as file:
+                        json.dump(self.data, file)
+                        file.flush()
+                        os.fsync(file.fileno())
+                    os.replace(tmp, self.path)
+                finally:
+                    Path(tmp).unlink(missing_ok=True)
         finally:
             self._close()
 
@@ -284,12 +288,19 @@ def _host_allowed(host: str, entries: tuple[str, ...]) -> bool:
     return False
 
 
+_MAX_PATH_DEPTH = 256
+
+
 def _resolved_path(value: Any) -> str | None:
     """Resolve a possibly missing path, rejecting unresolved symlinks."""
     if not isinstance(value, str) or not os.path.isabs(value) or "\x00" in value:
         return None
     try:
+        if len(Path(value).parts) > _MAX_PATH_DEPTH + 1:
+            return None
         resolved = os.path.realpath(value)
+        if len(Path(resolved).parts) > _MAX_PATH_DEPTH + 1:
+            return None
         part = resolved
         while part != os.path.dirname(part):
             if os.path.islink(part):
@@ -323,13 +334,16 @@ def _outside_root_contains(root: str, path: str) -> bool:
         identity = os.stat(root)
     except (FileNotFoundError, NotADirectoryError):
         return False
-    for part in (Path(path), *Path(path).parents):
+    while True:
         try:
-            if os.path.samestat(identity, part.stat()):
+            if os.path.samestat(identity, os.stat(path)):
                 return True
         except (FileNotFoundError, NotADirectoryError):
-            continue
-    return False
+            pass
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
 
 
 def arg_rules(rules: dict) -> Policy:
@@ -439,8 +453,11 @@ def arg_rules(rules: dict) -> Policy:
             if not values or any(not isinstance(item, str) for item in values):
                 return violation(call, arg, "allow_hosts")
             for item in values:
-                if type_name != "list" and (
-                    "," in item or any(char.isspace() for char in item)
+                email = "@" in item and "://" not in item
+                if "," in item or any(
+                    char.isspace() or unicodedata.category(char) == "Cc"
+                    or (email and char in '<>;"\\')
+                    for char in item
                 ):
                     return violation(call, arg, "allow_hosts")
                 host = _host(item, constraint.get("schemes", ("http", "https")))

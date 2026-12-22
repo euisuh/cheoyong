@@ -15,7 +15,7 @@ import sys
 
 from .engine import Cheoyong
 from .loader import load_policy_file
-from .types import Effect
+from .types import Effect, PolicyError
 
 
 MAX_EVENT_BYTES = 8 * 1024 * 1024
@@ -40,6 +40,8 @@ def main(argv: list[str] | None = None) -> int:
         help="log decisions and report would-be denials on stderr, but never block or ask",
     )
     args = parser.parse_args(argv)
+    error_status = 0 if args.shadow else 2
+    error_prefix = "cheoyong (shadow): hook error" if args.shadow else "cheoyong: hook error, blocking"
 
     try:
         stream = getattr(sys.stdin, "buffer", sys.stdin)
@@ -49,9 +51,13 @@ def main(argv: list[str] | None = None) -> int:
         if len(payload) > MAX_EVENT_BYTES:
             raise ValueError("hook event exceeds 8 MiB")
         event = json.loads(payload)
-        policies, default, audit = load_policy_file(
-            args.policy, state_dir=args.state_dir, audit_fallback=args.audit
-        )
+        try:
+            policies, default, audit = load_policy_file(
+                args.policy, state_dir=args.state_dir, audit_fallback=args.audit
+            )
+        except (PolicyError, ValueError, OSError) as exc:
+            print(f"{error_prefix}: policy error: {exc}", file=sys.stderr)
+            return error_status
         wall = Cheoyong(policies, default=default, audit=audit)
         tool_input = event["tool_input"]
         decision = wall.check(
@@ -61,9 +67,9 @@ def main(argv: list[str] | None = None) -> int:
             allow_rewrite=args.rewrite_input,
             defer_escalation=True,
         )
-    except Exception:  # noqa: BLE001 - every failure must block
-        print("cheoyong: hook error, blocking invalid event or configuration", file=sys.stderr)
-        return 2
+    except Exception:
+        print(f"{error_prefix}: invalid event or configuration", file=sys.stderr)
+        return error_status
     if args.shadow:
         if decision.effect is not Effect.ALLOW:
             print(f"cheoyong (shadow): would {decision.effect.value} by {decision.policy}", file=sys.stderr)

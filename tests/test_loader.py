@@ -6,6 +6,7 @@ import pytest
 import yaml
 
 from cheoyong import Effect, PolicyError, Cheoyong, load_policy_file
+from cheoyong.demo import DEMO_POLICY
 from cheoyong.loader import main
 from cheoyong.policies import (
     arg_rules,
@@ -31,7 +32,7 @@ def assert_rejected(tmp_path: Path, data, key_path: str) -> None:
 
 
 def test_emitted_policy_order_matches_contract() -> None:
-    policies, default, audit = load_policy_file("cheoyong/demo_policy.yaml")
+    policies, default, audit = load_policy_file(DEMO_POLICY)
     assert [policy._cheoyong_name for policy in policies] == [
         "arg_rules:*",
         "tool_allowlist:read_file,http_get,send_email,submit_order,write_file",
@@ -44,7 +45,7 @@ def test_emitted_policy_order_matches_contract() -> None:
 
 
 def test_round_trip_matches_hand_constructed_engine() -> None:
-    loaded = Cheoyong.from_file("cheoyong/demo_policy.yaml", escalate=lambda *_: True)
+    loaded = Cheoyong.from_file(str(DEMO_POLICY), escalate=lambda *_: True)
     hand = Cheoyong(
         [
             arg_rules({"*": {"*": {"denies": "CANARY-[0-9A-F]{4}"}}}),
@@ -285,3 +286,14 @@ def test_relative_audit_belongs_to_policy_directory(monkeypatch, tmp_path):
     assert not (tmp_path / "audit.jsonl").exists()
     if os.name == "posix":
         assert audit.stat().st_mode & 0o777 == 0o600
+
+
+def test_explicit_empty_argument_rules_allow_only_empty_args(tmp_path):
+    from cheoyong import Cheoyong, Effect
+
+    policy = tmp_path / "policy.yaml"
+    policy.write_text("version: 1\ndefault: allow\ntools: {ping: {args: {}}, pong: {}}\n")
+    wall = Cheoyong.from_file(str(policy))
+    assert wall.check("ping", {}).effect is Effect.ALLOW
+    assert wall.check("ping", {"extra": 1}).effect is Effect.DENY
+    assert wall.check("pong", {"extra": 1}).effect is Effect.ALLOW

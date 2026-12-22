@@ -231,3 +231,15 @@ def test_policy_files_and_rate_settings_isolate_persistent_windows(tmp_path, mon
     assert _hook_like_check((strict, tmp_path)) is Effect.ALLOW
     strict.write_text(body)
     assert _hook_like_check((strict, tmp_path)) is Effect.DENY
+
+
+def test_store_uses_private_files_without_reusing_legacy_temp_name(tmp_path):
+    state = tmp_path / "state"
+    wall = _store_wall(state)
+    assert wall.check("send", {}).effect is Effect.ALLOW
+    legacy_temp = state / "rate_limit.tmp"
+    legacy_temp.write_text("unrelated data")
+    assert wall.check("other", {}).effect is Effect.ALLOW
+    assert legacy_temp.read_text() == "unrelated data"
+    assert state.stat().st_mode & 0o077 == 0
+    assert (state / "rate_limit.json").stat().st_mode & 0o077 == 0

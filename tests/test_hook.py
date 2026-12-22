@@ -227,3 +227,14 @@ def test_shadow_mode_reports_but_never_blocks(monkeypatch, capsys, tmp_path) -> 
     assert (code, out.out) == (0, "")
     assert "would deny" in out.err
     assert json.loads(audit.read_text().splitlines()[0])["effect"] == "deny"
+
+
+@pytest.mark.parametrize(("flags", "status"), [([], 2), (["--shadow"], 0)])
+def test_policy_error_names_invalid_key(monkeypatch, capsys, tmp_path, flags, status):
+    policy = tmp_path / "policy.yaml"
+    policy.write_text("version: 1\ndefault: deny\ntools: {Bash: {bogus: true}}\n")
+    monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="ls")))
+    assert main(["--policy", str(policy), *flags]) == status
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "policy error: tools.Bash.bogus: unknown key" in captured.err

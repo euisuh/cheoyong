@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from collections.abc import Iterator
 from datetime import datetime
 import json
 import os
@@ -17,9 +18,9 @@ import yaml
 
 from . import __version__
 from .engine import Cheoyong
-from .loader import load_cases, load_policy_file
+from .loader import _load, _validate_audit, load_cases, load_policy_file
 from .policies import _host
-from .types import Effect, PolicyError, normalize_name
+from .types import Effect, PolicyError, normalize_arg_key, normalize_name
 
 
 def _expand_cwd(value: Any, cwd: Path) -> Any:
@@ -100,6 +101,13 @@ def _write_settings(path: Path, entry: dict) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
+def _template(mode: str) -> Path:
+    bundled = Path(__file__).with_name(f"claude_code_{mode}.yaml")
+    if bundled.is_file():
+        return bundled
+    return Path(__file__).resolve().parents[1] / f"examples/claude-code/{mode}.yaml"
+
+
 def _init(*, write: bool, observe: bool) -> int:
     hook = shutil.which("cheoyong-hook")
     if hook is None:
@@ -108,11 +116,8 @@ def _init(*, write: bool, observe: bool) -> int:
     directory = Path.home() / ".claude"
     mode = "observe" if observe else "policy"
     policy = directory / f"cheoyong-{mode}.yaml"
-    template = Path(__file__).with_name(f"claude_code_{mode}.yaml")
-    if not template.is_file():
-        template = Path(__file__).resolve().parents[1] / f"examples/claude-code/{mode}.yaml"
     try:
-        content = template.read_bytes()
+        content = _template(mode).read_bytes()
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             fd = os.open(policy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -135,14 +140,38 @@ def _init(*, write: bool, observe: bool) -> int:
     settings = directory / "settings.json"
     if write:
         try:
+            load_policy_file(policy, audit_enabled=False)
             _write_settings(settings, entry)
-        except (OSError, ValueError, TypeError, AttributeError) as exc:
+        except (OSError, ValueError, PolicyError, TypeError, AttributeError, RecursionError) as exc:
             print(f"Cannot update {settings}: {exc}", file=sys.stderr)
             return 1
     else:
         print(f"Merge this hook into {settings}", file=sys.stderr)
         print(json.dumps({"hooks": {"PreToolUse": [entry]}}, indent=2))
     return 0
+
+
+def _doctor(cwd: Path) -> int:
+    settings = Path.home() / ".claude" / "settings.json"
+    try:
+        config = json.loads(settings.read_text(encoding="utf-8"))
+        commands = []
+        for group in config.get("hooks", {}).get("PreToolUse", []):
+            for hook in group.get("hooks", []):
+                if hook.get("type") == "command":
+                    words = shlex.split(hook["command"])
+                    if words and Path(words[0]).name == "cheoyong-hook":
+                        commands.append(words)
+        if len(commands) != 1:
+            raise ValueError("expected one cheoyong-hook command in PreToolUse")
+        executable, *flags = commands[0]
+        if shutil.which(executable) is None:
+            raise ValueError(f"hook executable unavailable: {executable}")
+        resolved = Path(flags[flags.index("--policy") + 1])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+        print(f"Cannot check {settings}: {exc}", file=sys.stderr)
+        return 1
+    return _run_cases(resolved, cwd)
 
 
 def _audit(path: Path) -> int:
@@ -181,10 +210,26 @@ def _audit(path: Path) -> int:
     return 0
 
 
-def _suggest(path: Path) -> int:
+def _masked_keys(value: Any) -> Iterator[str]:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if item == "<redacted>":
+                yield normalize_arg_key(key)
+            else:
+                yield from _masked_keys(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _masked_keys(item)
+
+
+def _suggest(path: Path, source: Path | None) -> int:
     """Draft a deny-by-default policy from the allowed calls in an audit log."""
     seen: dict[str, list[dict]] = {}
     try:
+        redact = {
+            normalize_arg_key(key)
+            for key in _validate_audit(_load(source or _template("observe")).get("audit", {})).get("redact", [])
+        }
         with path.open(encoding="utf-8") as file:
             for number, line in enumerate(file, 1):
                 try:
@@ -195,9 +240,10 @@ def _suggest(path: Path) -> int:
                 except (ValueError, KeyError, TypeError):
                     print(f"{path}:{number}: invalid audit record", file=sys.stderr)
                     return 1
+                redact.update(_masked_keys(args))
                 if effect == "allow" and tool:
                     seen.setdefault(tool, []).append(args)
-    except (OSError, UnicodeError) as exc:
+    except (OSError, ValueError, PolicyError, RecursionError) as exc:
         print(exc, file=sys.stderr)
         return 1
     tools: dict[str, dict] = {}
@@ -206,6 +252,8 @@ def _suggest(path: Path) -> int:
         rules: dict[str, dict] = {}
         fixture: dict[str, str] = {}
         for key in sorted({k for call in calls for k in call}):
+            if normalize_arg_key(key) in redact:
+                continue
             values = [call[key] for call in calls if key in call]
             # Redacted values carry no information; leave that key unconstrained.
             if not all(isinstance(v, str) and "<redacted>" not in v and "[REDACTED]" not in v for v in values):
@@ -236,12 +284,13 @@ def _suggest(path: Path) -> int:
     cases.append({"tool": unseen, "args": {}, "expect": "deny"})
     sys.stdout.write("# Drafted from audit traffic. Review before enforcing.\n")
     sys.stdout.write(yaml.safe_dump(
-        {"version": 1, "default": "deny", "tools": tools, "cases": cases}, sort_keys=False
+        {"version": 1, "default": "deny", "audit": {"redact": sorted(redact)}, "tools": tools, "cases": cases},
+        sort_keys=False,
     ))
     return 0
 
 
-def _replay(policy: Path, audit: Path) -> int:
+def _replay(policy: Path, audit: Path, baseline: Path | None, new_allows: bool) -> int:
     now = float("-inf")
     changes: Counter[tuple[str, str, str, str]] = Counter()
     checked = skipped = 0
@@ -249,6 +298,10 @@ def _replay(policy: Path, audit: Path) -> int:
     try:
         policies, default, _ = load_policy_file(policy, audit_enabled=False, clock=lambda: now)
         wall = Cheoyong(policies, default=default)
+        original_wall = None
+        if baseline is not None:
+            policies, default, _ = load_policy_file(baseline, audit_enabled=False, clock=lambda: now)
+            original_wall = Cheoyong(policies, default=default)
         with audit.open(encoding="utf-8") as file:
             for number, line in enumerate(file, 1):
                 record = json.loads(line)
@@ -265,9 +318,11 @@ def _replay(policy: Path, audit: Path) -> int:
                 if timestamp.tzinfo is None:
                     raise ValueError("audit timestamp must include a timezone")
                 now = max(now, timestamp.timestamp())
+                if original_wall is not None:
+                    original = original_wall.check(tool, args, context, defer_escalation=True).effect.value
                 result = wall.check(tool, args, context, defer_escalation=True)
                 checked += 1
-                if result.effect.value != original:
+                if result.effect.value != original and (not new_allows or result.effect is Effect.ALLOW):
                     changes[tool, result.policy, original, result.effect.value] += 1
     except (OSError, PolicyError, RecursionError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         print(f"Cannot replay {policy} against {audit} (audit line {number})", file=sys.stderr)
@@ -286,34 +341,43 @@ def _replay(policy: Path, audit: Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="cheoyong")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("command", choices=["check", "test", "init", "audit", "suggest", "replay"])
-    parser.add_argument("path", nargs="?", type=Path, help="policy or audit log path")
-    parser.add_argument("tool", nargs="?")
-    parser.add_argument("args", nargs="?", help="tool arguments as JSON")
-    parser.add_argument("--cwd", type=Path, default=Path.cwd(), help="project directory for path rules")
-    parser.add_argument("--write", action="store_true", help="install the Claude Code hook in settings.json")
-    parser.add_argument("--observe", action="store_true", help="install the allow-by-default observation policy")
+    commands = parser.add_subparsers(dest="command", required=True)
+    check = commands.add_parser("check", help="evaluate one tool call",
+                                description="Example: cheoyong check policy.yaml Read '{}'")
+    check.add_argument("path", type=Path, metavar="POLICY")
+    check.add_argument("tool")
+    check.add_argument("args", help="tool arguments as JSON")
+    test = commands.add_parser("test", help="run policy cases")
+    test.add_argument("path", type=Path, metavar="POLICY")
+    doctor = commands.add_parser("doctor", help="check the installed Claude Code hook and run its policy cases")
+    for command in (check, test, doctor):
+        command.add_argument("--cwd", type=Path, default=Path.cwd(), help="project directory for path rules")
+    init = commands.add_parser("init", help="configure the Claude Code hook")
+    init.add_argument("--write", action="store_true", help="install the hook in settings.json")
+    init.add_argument("--observe", action="store_true", help="install the allow-by-default observation policy")
+    audit = commands.add_parser("audit", help="summarize audit decisions")
+    audit.add_argument("path", type=Path, metavar="AUDIT")
+    suggest = commands.add_parser("suggest", help="draft a policy from allowed calls")
+    suggest.add_argument("path", type=Path, metavar="AUDIT")
+    suggest.add_argument("--from-policy", type=Path, help="observation policy whose audit redactions to preserve")
+    replay = commands.add_parser("replay", help="compare decisions on recorded calls")
+    replay.add_argument("path", type=Path, metavar="POLICY")
+    replay.add_argument("audit", type=Path, metavar="AUDIT")
+    replay.add_argument("--baseline", type=Path, help="compare against this policy instead of logged decisions")
+    replay.add_argument("--new-allows", action="store_true", help="show only calls that become allowed")
     args = parser.parse_args(argv)
-    if (args.write or args.observe) and args.command != "init":
-        parser.error("--write and --observe require init")
     if args.command == "init":
-        if args.path is not None:
-            parser.error("init takes no positional arguments")
         return _init(write=args.write, observe=args.observe)
-    if args.path is None:
-        parser.error(f"{args.command} needs a path")
+    if args.command == "doctor":
+        return _doctor(args.cwd)
     if args.command == "replay":
-        if args.tool is None or args.args is not None:
-            parser.error("replay needs POLICY and AUDIT")
-        return _replay(args.path, Path(args.tool))
+        return _replay(args.path, args.audit, args.baseline, args.new_allows)
     if args.command == "audit":
         return _audit(args.path)
     if args.command == "suggest":
-        return _suggest(args.path)
+        return _suggest(args.path, args.from_policy)
     if args.command == "test":
         return _run_cases(args.path, args.cwd)
-    if args.tool is None or args.args is None:
-        parser.error("check needs TOOL and ARGS")
     try:
         tool_args = json.loads(args.args)
         policies, default, _ = load_policy_file(args.path, audit_enabled=False)

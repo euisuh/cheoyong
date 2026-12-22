@@ -174,3 +174,74 @@ def test_cwd_expansion_reaches_nested_case_args(tmp_path):
         "cases: [{tool: Read, args: {files: [{path: $cwd/notes.txt}]}, expect: deny}]\n"
     )
     assert main(["test", str(policy), "--cwd", str(tmp_path)]) == 0
+
+
+def test_init_refuses_invalid_policy_before_writing_settings(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("cheoyong.__main__.shutil.which", lambda _: "/bin/cheoyong-hook")
+    directory = tmp_path / ".claude"
+    directory.mkdir()
+    (directory / "cheoyong-observe.yaml").write_text("version: 1\ndefault: observe\n")
+    assert main(["init", "--observe", "--write"]) == 1
+    assert "default" in capsys.readouterr().err
+    assert not (directory / "settings.json").exists()
+
+
+def test_doctor_runs_cases_from_installed_policy(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("cheoyong.__main__.shutil.which", lambda _: "/bin/cheoyong-hook")
+    assert main(["init", "--observe", "--write"]) == 0
+    assert main(["doctor"]) == 0
+    assert "1/1 cases passed" in capsys.readouterr().out
+
+
+def test_check_help_lists_only_check_options(capsys):
+    import pytest
+
+    with pytest.raises(SystemExit) as error:
+        main(["check", "--help"])
+    assert error.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "cheoyong check" in help_text and "POLICY" in help_text
+    assert "--observe" not in help_text
+
+
+def test_suggest_preserves_observation_redactions(tmp_path, capsys):
+    from cheoyong import Cheoyong
+
+    source = tmp_path / "observe.yaml"
+    source.write_text("version: 1\ndefault: allow\naudit: {redact: [internal_note]}\n")
+    log = tmp_path / "audit.jsonl"
+    log.write_text(json.dumps({"tool": "Bash", "effect": "allow", "args": {
+        "command": "<redacted>", "meta": {"nested_note": "<redacted>"},
+    }}))
+    assert main(["suggest", str(log), "--from-policy", str(source)]) == 0
+    draft = tmp_path / "draft.yaml"
+    draft.write_text(capsys.readouterr().out)
+    wall = Cheoyong.from_file(str(draft))
+    wall.check("Bash", {"command": "test", "internal_note": "private", "meta": {"nested_note": "private"}})
+    assert wall.audit.records[0]["args"] == {
+        "command": "<redacted>", "internal_note": "<redacted>", "meta": {"nested_note": "<redacted>"},
+    }
+
+
+def test_replay_surfaces_new_allows_against_a_baseline(tmp_path, capsys):
+    candidate = tmp_path / "candidate.yaml"
+    candidate.write_text("version: 1\ndefault: deny\ntools: {Read: {allow: true}}\n")
+    baseline = tmp_path / "baseline.yaml"
+    baseline.write_text("version: 1\ndefault: deny\ntools: {Write: {allow: true}}\n")
+    log = tmp_path / "audit.jsonl"
+    rows = [
+        {"ts": "2026-01-01T12:00:00Z", "context": {}, "effect": "allow", "tool": tool, "args": {}}
+        for tool in ("Read", "Write")
+    ]
+    log.write_text("\n".join(map(json.dumps, rows)))
+    assert main(["replay", str(candidate), str(log), "--baseline", str(baseline), "--new-allows"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "checked": 2, "skipped": 0,
+        "changes": [{"tool": "Read", "policy": "tool_allowlist", "from": "deny", "to": "allow", "count": 1}],
+    }

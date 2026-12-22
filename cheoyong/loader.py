@@ -302,7 +302,7 @@ def load_policy_file(
     specific_args = {
         name: block["args"]
         for name, block in validated.items()
-        if name != "*" and block.get("args")
+        if name != "*" and "args" in block
     }
     if specific_args:
         policies.append(

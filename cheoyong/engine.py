@@ -144,6 +144,8 @@ class Cheoyong:
                             continue
                         rewritten |= call.args != result.args
                         call = replace(call, args=result.args)
+                        if rewritten:
+                            audit_args = call.args
                         if result.effect is Effect.DENY:
                             decided = result
                             break
@@ -178,7 +180,6 @@ class Cheoyong:
                         error = repr(exc)
                         decision = Decision(Effect.DENY, f"policy_error: {error}", "policy_error", call.args)
                         return decision
-                    audit_args = call.args
                     if not allow_rewrite:
                         decision = Decision(
                             Effect.DENY, "rewrote the input; blocking",
@@ -207,6 +208,10 @@ class Cheoyong:
                             transaction.enter_context(self._commit_lock)
                             try:
                                 for policy in self.policies:
+                                    validate = getattr(policy, "validate_final", None)
+                                    if validate is not None and (failure := validate(call)) is not None:
+                                        decision = failure
+                                        return decision
                                     recheck = getattr(policy, "recheck", None)
                                     if recheck is not None and (failure := recheck(call)) is not None:
                                         decision = failure

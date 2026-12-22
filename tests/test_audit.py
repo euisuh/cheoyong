@@ -176,3 +176,17 @@ def test_denied_url_and_nested_keys_are_redacted_from_jsonl(tmp_path):
     log = (tmp_path / "audit.jsonl").read_text()
     assert "fixture-" not in log and "key-value" not in log
     assert json.loads(log.splitlines()[0])["args"] == {"url": "[REDACTED]"}
+
+
+def test_denied_call_retains_rewritten_args_in_audit(tmp_path):
+    from cheoyong import Cheoyong, Effect
+
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "version: 1\ndefault: allow\naudit: {}\ntools:\n  send_email:\n    args:\n"
+        "      body: {denies: SECRET, on_violation: redact}\n"
+        "      to: {allow_hosts: [example.com]}\n"
+    )
+    wall = Cheoyong.from_file(str(policy))
+    assert wall.check("send_email", {"body": "SECRET", "to": "a@invalid.test"}).effect is Effect.DENY
+    assert wall.audit.records[0]["args"] == {"body": "[REDACTED]", "to": "a@invalid.test"}

@@ -104,3 +104,25 @@ def test_outside_checks_filesystem_identity_of_ancestors(tmp_path):
     wall = Cheoyong([arg_rules({"Write": {"path": {"outside": [str(protected)]}}})],
                     default=Effect.ALLOW)
     assert wall.check("Write", {"path": str(alias / "new" / "notes.txt")}).effect is Effect.DENY
+
+
+def test_path_depth_is_bounded(root):
+    assert check(root, str(root / ("part/" * 257))).effect is Effect.DENY
+
+
+def test_approval_revalidates_coverage_of_resolved_path(root):
+    link = root / "link"
+    link.symlink_to(root / "sub", target_is_directory=True)
+
+    def approve(call, decision):
+        link.unlink()
+        link.symlink_to(root.parent / "outside", target_is_directory=True)
+        return True
+
+    from cheoyong.policies import sensitive
+
+    rules = arg_rules({"write": {"path": {"within": [str(root)]}}})
+    wall = Cheoyong([rules, sensitive(["write"])], default=Effect.ALLOW, escalate=approve)
+    result = wall.check("write", {"path": str(link / "notes")})
+    assert result.effect is Effect.DENY
+    assert "within" in result.reason
