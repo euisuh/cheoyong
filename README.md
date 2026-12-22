@@ -152,6 +152,10 @@ cheoyong check examples/claude-code/policy.yaml Bash '{"command":"git status"}'
 
 `check` prints a JSON decision and rule reason, with exit 0 for allow, 2 for deny or escalation, and 1 for invalid policy or JSON. It uses the current directory as `$cwd` unless you pass `--cwd`. Each invocation evaluates one call with fresh rate-limit state and writes no audit records.
 
+### Policy tests
+
+Add a `cases:` list of `{tool, args, expect}` (`allow`, `deny` or `escalate`) to the policy file and run `cheoyong test policy.yaml`. It exits 0 when every case matches, 2 on any mismatch, 1 on an invalid policy. Use it in CI to review policy edits.
+
 ## Integration
 
 ### A tool-call loop

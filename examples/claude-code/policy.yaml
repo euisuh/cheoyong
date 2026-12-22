@@ -62,3 +62,9 @@ tools:
   "*":
     args:
       "*": {denies: 'AKIA[0-9A-Z]{16}'}
+cases:
+  - {tool: Bash, args: {command: git status}, expect: allow}
+  - {tool: Bash, args: {command: rm -rf /}, expect: deny}
+  - {tool: Grep, args: {pattern: ".", path: ~/.ssh}, expect: deny}
+  - {tool: Read, args: {file_path: ~/.ssh/id_rsa}, expect: deny}
+  - {tool: mcp__x__y, args: {}, expect: deny}

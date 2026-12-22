@@ -25,7 +25,7 @@ from .policies import (
 from .types import Effect, Policy, PolicyError, match_arg_key, normalize_name
 
 
-_TOP_KEYS = {"version", "default", "audit", "tools"}
+_TOP_KEYS = {"version", "default", "audit", "tools", "cases"}
 _TOOL_KEYS = {"allow", "args", "rate_limit", "sensitive"}
 _ARG_KEYS = {
     "required",
@@ -156,6 +156,26 @@ def _validate_audit(value: Any) -> dict[str, Any]:
     if not isinstance(redact, list) or any(not isinstance(item, str) for item in redact):
         raise _error("audit.redact", "must be a list of strings")
     return audit
+
+
+def load_cases(path: str | Path) -> list[dict[str, Any]]:
+    """Return the validated `cases:` block: [{tool, args, expect}]."""
+    raw = _load(Path(path)).get("cases", [])
+    if not isinstance(raw, list):
+        raise _error("cases", "must be a list")
+    cases = []
+    for i, case in enumerate(raw):
+        where = f"cases[{i}]"
+        case = _mapping(case, where)
+        _reject_unknown(case, {"tool", "args", "expect"}, where)
+        if not isinstance(case.get("tool"), str):
+            raise _error(f"{where}.tool", "must be a string")
+        if not isinstance(case.get("args", {}), dict):
+            raise _error(f"{where}.args", "must be a mapping")
+        if case.get("expect") not in {"allow", "deny", "escalate"}:
+            raise _error(f"{where}.expect", "must be allow, deny or escalate")
+        cases.append({"tool": case["tool"], "args": case.get("args", {}), "expect": case["expect"]})
+    return cases
 
 
 def _unique_pairs(pairs: list[tuple[Any, Any]]) -> dict[str, Any]:

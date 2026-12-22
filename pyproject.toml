@@ -9,7 +9,14 @@ description = "Policy enforcement between an LLM agent and its tools"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
-classifiers = ["Operating System :: OS Independent", "Typing :: Typed"]
+keywords = ["llm", "agent", "policy", "security", "claude-code", "mcp"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Topic :: Security",
+  "Typing :: Typed",
+]
 dependencies = ["pyyaml>=6", "idna>=3.7"]
 
 [project.scripts]
@@ -22,6 +29,8 @@ dev = ["pytest", "ruff", "mypy", "types-PyYAML"]
 
 [project.urls]
 Repository = "https://github.com/euisuh/cheoyong"
+Issues = "https://github.com/euisuh/cheoyong/issues"
+Changelog = "https://github.com/euisuh/cheoyong/blob/main/CHANGELOG.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["cheoyong"]

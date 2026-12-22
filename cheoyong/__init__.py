@@ -4,10 +4,11 @@ from .types import Decision, Effect, PolicyError, ToolCall, ToolCallBlocked
 __version__ = "0.1.0"
 
 
-def load_policy_file(path, state_dir=None):
+def load_policy_file(*args, **kwargs):
     from .loader import load_policy_file as load
 
-    return load(path, state_dir=state_dir)
+    return load(*args, **kwargs)
+
 
 __all__ = [
     "Decision",

@@ -13,3 +13,19 @@ def test_check_reports_decision_without_auditing(tmp_path, capsys):
         assert main(["check", str(policy), tool, "{}"]) == status
         assert json.loads(capsys.readouterr().out)["effect"] == effect
     assert not (tmp_path / "audit.jsonl").exists()
+
+
+def test_test_command_runs_cases(tmp_path, capsys):
+    policy = tmp_path / "policy.yaml"
+    body = (
+        "version: 1\ndefault: deny\ntools: {read: {allow: true}}\n"
+        "cases:\n  - {tool: read, expect: allow}\n  - {tool: other, args: {a: 1}, expect: deny}\n"
+    )
+    policy.write_text(body)
+    assert main(["test", str(policy)]) == 0
+    assert "2/2 cases passed" in capsys.readouterr().out
+    policy.write_text(body.replace("expect: deny", "expect: allow"))
+    assert main(["test", str(policy)]) == 2
+    assert "FAIL other" in capsys.readouterr().out
+    policy.write_text(body.replace("expect: deny", "expect: maybe"))
+    assert main(["test", str(policy)]) == 1
