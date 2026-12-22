@@ -18,6 +18,9 @@ from .loader import load_policy_file
 from .types import Effect
 
 
+MAX_EVENT_BYTES = 8 * 1024 * 1024
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="cheoyong-hook")
     parser.add_argument("--policy", required=True, help="YAML or JSON policy file")
@@ -34,7 +37,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        event = json.load(sys.stdin)
+        stream = getattr(sys.stdin, "buffer", sys.stdin)
+        payload = stream.read(MAX_EVENT_BYTES + 1)
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        if len(payload) > MAX_EVENT_BYTES:
+            raise ValueError("hook event exceeds 8 MiB")
+        event = json.loads(payload)
         policies, default, audit = load_policy_file(
             args.policy, state_dir=args.state_dir, audit_fallback=args.audit
         )
@@ -47,11 +56,12 @@ def main(argv: list[str] | None = None) -> int:
             allow_rewrite=args.rewrite_input,
             defer_escalation=True,
         )
-    except Exception as exc:  # noqa: BLE001 - every failure must block
-        print(f"cheoyong: hook error, blocking: {exc!r}", file=sys.stderr)
+    except Exception:  # noqa: BLE001 - every failure must block
+        print("cheoyong: hook error, blocking invalid event or configuration", file=sys.stderr)
         return 2
     if decision.effect is Effect.DENY:
-        print(f"cheoyong: denied by {decision.policy}: {decision.reason}", file=sys.stderr)
+        reason = "invalid tool input" if decision.policy == "normalization" else decision.reason
+        print(f"cheoyong: denied by {decision.policy}: {reason}", file=sys.stderr)
         return 2
     output: dict[str, object] = {"hookEventName": "PreToolUse"}
     if decision.effect is Effect.ESCALATE:

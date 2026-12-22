@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import math
 import os
@@ -226,12 +227,13 @@ def _named(policy: Policy, name: str) -> Policy:
 
 def load_policy_file(
     path: str | Path, state_dir: str | Path | None = None,
-    *, audit_fallback: str | Path | None = None, audit_enabled: bool = True
+    *, audit_fallback: str | Path | None = None, audit_enabled: bool = True,
+    clock: Callable[[], float] | None = None,
 ) -> tuple[list[Policy], Effect, AuditLog | None]:
     """Load and fully validate a policy file before returning any policies.
 
     With `state_dir`, rate-limit windows persist in a file there and are shared
-    by every process that uses the same directory.
+    by processes using the same policy path and rate settings.
     """
     data = _load(Path(path))
     _reject_unknown(data, _TOP_KEYS, "")
@@ -320,6 +322,8 @@ def load_policy_file(
                     rate["per_seconds"],
                     rate.get("key", []),
                     store=store,
+                    clock=clock,
+                    namespace=str(Path(path).resolve()),
                 ),
                 f"rate_limit:{name}",
             )

@@ -93,3 +93,14 @@ def test_matches_escapes_project_directory(tmp_path):
         "read", {"path": str(tmp_path / "work-space" / "draft")}, context
     ).effect is Effect.DENY
     assert wall.check("read", {"path": str(cwd / "draft")}).effect is Effect.DENY
+
+
+def test_outside_checks_filesystem_identity_of_ancestors(tmp_path):
+    protected = tmp_path / ".git"
+    protected.mkdir()
+    alias = tmp_path / ".GIT"
+    if not alias.exists():
+        pytest.skip("requires a case-insensitive filesystem")
+    wall = Cheoyong([arg_rules({"Write": {"path": {"outside": [str(protected)]}}})],
+                    default=Effect.ALLOW)
+    assert wall.check("Write", {"path": str(alias / "new" / "notes.txt")}).effect is Effect.DENY

@@ -156,3 +156,23 @@ def test_audit_logs_only_final_rewritten_args():
         "title": "[REDACTED]", "body": ["[REDACTED]"], "private": "<redacted>"
     }
     assert args["body"] == ["CANARY"]
+
+
+def test_denied_url_and_nested_keys_are_redacted_from_jsonl(tmp_path):
+    from cheoyong.engine import Cheoyong
+
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "version: 1\ndefault: allow\naudit: {path: audit.jsonl}\n"
+        "tools: {'*': {args: {'*': {denies: 'fixture-[a-z]+'}}}}\n"
+    )
+    wall = Cheoyong.from_file(str(policy))
+    for args in (
+        {"url": "https://example.org/?token=fixture-value"},
+        {"payload": [{"fixture-nested": "nested-key-value"}]},
+        {"fixture-key": "top-key-value"},
+    ):
+        assert wall.check("WebFetch", args).effect is Effect.DENY
+    log = (tmp_path / "audit.jsonl").read_text()
+    assert "fixture-" not in log and "key-value" not in log
+    assert json.loads(log.splitlines()[0])["args"] == {"url": "[REDACTED]"}

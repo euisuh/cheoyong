@@ -11,6 +11,7 @@ from typing import Any
 
 from .audit import AuditLog
 from .types import (
+    MAX_TOOL_NAME_LENGTH,
     Decision,
     Effect,
     NormalizationError,
@@ -109,6 +110,7 @@ class Cheoyong:
     ) -> Decision:
         started = perf_counter()
         incoming_args: dict[str, Any] = {}
+        audit_tool = tool if type(tool) is str and len(tool) <= MAX_TOOL_NAME_LENGTH else None
         rewritten = False
         audit_args: dict[str, Any] | None = None
         copied_context = dict(context or {})
@@ -120,8 +122,8 @@ class Cheoyong:
             with ExitStack() as transaction:
                 transaction.enter_context(self._commit_lock)
                 try:
-                    if type(tool) is not str:
-                        raise NormalizationError("tool name must be a string")
+                    if audit_tool is None:
+                        raise NormalizationError("invalid tool name type or length")
                     bound_args(args)
                     incoming_args = args
                     call = ToolCall(tool, args, copied_context)
@@ -166,11 +168,16 @@ class Cheoyong:
                     decision = decided
                     return decision
                 if rewritten:
-                    for policy in self.policies:
-                        validate = getattr(policy, "validate_final", None)
-                        if validate is not None and (failure := validate(call)) is not None:
-                            decision = failure
-                            return decision
+                    try:
+                        for policy in self.policies:
+                            validate = getattr(policy, "validate_final", None)
+                            if validate is not None and (failure := validate(call)) is not None:
+                                decision = failure
+                                return decision
+                    except Exception as exc:
+                        error = repr(exc)
+                        decision = Decision(Effect.DENY, f"policy_error: {error}", "policy_error", call.args)
+                        return decision
                     audit_args = call.args
                     if not allow_rewrite:
                         decision = Decision(
@@ -198,11 +205,16 @@ class Cheoyong:
                             )
                         if approved:
                             transaction.enter_context(self._commit_lock)
-                            for policy in self.policies:
-                                recheck = getattr(policy, "recheck", None)
-                                if recheck is not None and (failure := recheck(call)) is not None:
-                                    decision = failure
-                                    return decision
+                            try:
+                                for policy in self.policies:
+                                    recheck = getattr(policy, "recheck", None)
+                                    if recheck is not None and (failure := recheck(call)) is not None:
+                                        decision = failure
+                                        return decision
+                            except Exception as exc:
+                                error = repr(exc)
+                                decision = Decision(Effect.DENY, f"policy_error: {error}", "policy_error", call.args)
+                                return decision
                 if decision is None:
                     decision = decided or Decision(
                         self.default,
@@ -235,18 +247,26 @@ class Cheoyong:
             if self.audit is not None and decision is not None:
                 from . import __version__
 
+                logged_args = (audit_args or {}) if rewritten else incoming_args
+                unredacted_args = logged_args
+                if audit_tool is not None:
+                    for policy in self.policies:
+                        redact = getattr(policy, "redact_audit", None)
+                        if redact is not None:
+                            logged_args = redact(audit_tool, logged_args)
                 self.audit.write(
                     {
                         "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace(
                             "+00:00", "Z"
                         ),
                         "cheoyong_version": __version__,
-                        "tool": tool if type(tool) is str else None,
-                        "args": (audit_args or {}) if rewritten else incoming_args,
+                        "tool": audit_tool,
+                        "args": logged_args,
+                        **({"args_redacted": True} if logged_args != unredacted_args else {}),
                         **({"rewritten": True} if rewritten else {}),
                         "context": copied_context,
                         "effect": decision.effect.value,
-                        "reason": decision.reason,
+                        "reason": ("invalid tool input" if decision.policy == "normalization" else decision.reason),
                         "policy": decision.policy,
                         "escalated": escalated,
                         "approved": approved,

@@ -204,3 +204,16 @@ def test_example_settings_hook_subprocess(tmp_path):
             assert "denied by arg_rules:write.file_path" in result.stderr
         else:
             assert result.stderr == ""
+
+
+def test_hook_caps_bytes_before_decoding(monkeypatch, capsys):
+    monkeypatch.setattr("cheoyong.hook.MAX_EVENT_BYTES", 16)
+    code, stdout, stderr = run(monkeypatch, capsys, event("Read", file_path="/demo"))
+    assert code == 2 and not stdout and "hook error, blocking" in stderr
+
+
+def test_hook_denies_oversized_tool_name(monkeypatch, capsys):
+    from cheoyong.types import MAX_TOOL_NAME_LENGTH
+
+    code, _, stderr = run(monkeypatch, capsys, event("x" * (MAX_TOOL_NAME_LENGTH + 1)))
+    assert code == 2 and "normalization" in stderr

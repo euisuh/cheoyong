@@ -6,6 +6,7 @@ import math
 import unicodedata
 
 
+MAX_TOOL_NAME_LENGTH = 1024
 MAX_VALUE_DEPTH = 20
 MAX_SCANNED_STRINGS = 10_000
 
@@ -135,6 +136,8 @@ class ToolCall:
     norm_args: dict[str, Any] = field(init=False)
 
     def __post_init__(self) -> None:
+        if type(self.tool) is not str or len(self.tool) > MAX_TOOL_NAME_LENGTH:
+            raise NormalizationError(f"tool name must be a string of at most {MAX_TOOL_NAME_LENGTH} characters")
         object.__setattr__(self, "norm_tool", normalize_name(self.tool))
         object.__setattr__(self, "norm_args", normalize_args(self.args))
 

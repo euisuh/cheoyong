@@ -101,8 +101,16 @@ class FileWindowStore:
             except FileNotFoundError:
                 text = "{}"
             data = json.loads(text, parse_constant=_reject_constant)
-            if not isinstance(data, dict):
-                raise ValueError(f"{self.path}: not a JSON object")
+            if not isinstance(data, dict) or any(
+                not isinstance(table, dict)
+                or any(
+                    not isinstance(window, list)
+                    or any(type(ts) not in (int, float) or not math.isfinite(ts) for ts in window)
+                    for window in table.values()
+                )
+                for table in data.values()
+            ):
+                raise ValueError(f"{self.path}: malformed rate-limit state")
             self.data = data
         except BaseException:
             self._close()
@@ -135,6 +143,8 @@ def rate_limit(
     key: Sequence[str] = (),
     clock: Callable[[], float] | None = None,
     store: FileWindowStore | None = None,
+    *,
+    namespace: str | None = None,
 ) -> Policy:
     """Limit allowed calls per sliding window, optionally keyed by context.
 
@@ -145,13 +155,15 @@ def rate_limit(
     norm_tool = normalize_name(tool)
     if clock is None:
         clock = time.monotonic if store is None else time.time
+    key = tuple(key)
+    table_key = "rate_limit:v2:" + json.dumps((namespace, norm_tool, max_calls, per_seconds, key))
     memory: dict[Any, list[float]] = {}
     lock = Lock()
 
     def windows() -> dict[Any, list[float]]:
         if store is None:
             return memory
-        return store.data.setdefault(f"rate_limit:{norm_tool}", {})
+        return store.data.setdefault(table_key, {})
 
     def window_key(call: ToolCall) -> Any:
         parts = (call.norm_tool, *(call.context.get(name) for name in key))
@@ -161,10 +173,6 @@ def rate_limit(
         # ponytail: evicts every key of this tool per call; O(keys), fine to ~10^4.
         table = windows()
         for name in list(table):
-            if not isinstance(table[name], list) or not all(
-                type(ts) in (int, float) and math.isfinite(ts) for ts in table[name]
-            ):
-                raise ValueError(f"malformed rate-limit window {name!r}")
             table[name] = [ts for ts in table[name] if now - ts <= per_seconds]
             if not table[name]:
                 del table[name]
@@ -308,6 +316,22 @@ def _contains(root: str, path: str) -> bool:
         return False
 
 
+def _outside_root_contains(root: str, path: str) -> bool:
+    if _contains(root, path):
+        return True
+    try:
+        identity = os.stat(root)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    for part in (Path(path), *Path(path).parents):
+        try:
+            if os.path.samestat(identity, part.stat()):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return False
+
+
 def arg_rules(rules: dict) -> Policy:
     """Validate normalized args; global rules run before tool-specific rules."""
     prepared: dict[str, dict[str, dict[str, Any]]] = {}
@@ -432,7 +456,8 @@ def arg_rules(rules: dict) -> Policy:
                 roots = [_root(root, call.context) for root in constraint[key]]
                 if resolved is None or any(root is None for root in roots):
                     return violation(call, arg, key)
-                inside = any(_contains(root, resolved) for root in roots if root is not None)
+                contains = _contains if key == "within" else _outside_root_contains
+                inside = any(contains(root, resolved) for root in roots if root is not None)
                 if inside != (key == "within"):
                     return violation(call, arg, key)
         return None
@@ -455,7 +480,7 @@ def arg_rules(rules: dict) -> Policy:
                         if constraint["denies"].search(raw_key) or constraint[
                             "denies"
                         ].search(unicodedata.normalize("NFKC", raw_key)):
-                            return violation(call, target, "denies")
+                            return violation(call, "*", "denies")
                 if arg == "*":
                     targets = tuple(values_by_norm.items())
                 else:
@@ -494,5 +519,43 @@ def arg_rules(rules: dict) -> Policy:
     def validate_final(call: ToolCall) -> Decision | None:
         return policy(call, final=True)
 
+    def redact_audit(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        rulesets = (prepared.get("*", {}), prepared.get(normalize_name(tool), {}))
+
+        def matches(text: str, patterns: list[re.Pattern[str]]) -> bool:
+            normalized = unicodedata.normalize("NFKC", text)
+            return any(pattern.search(text) or pattern.search(normalized) for pattern in patterns)
+
+        def redact_value(value: Any, patterns: list[re.Pattern[str]]) -> Any:
+            if isinstance(value, str):
+                return "[REDACTED]" if matches(value, patterns) else value
+            if isinstance(value, list):
+                return [redact_value(item, patterns) for item in value]
+            if isinstance(value, dict):
+                return {
+                    key: redact_value(item, patterns)
+                    for key, item in value.items() if not matches(key, patterns)
+                }
+            return value
+
+        result = {}
+        for key, value in args.items():
+            constraints = [
+                rules[arg]
+                for rules in rulesets for arg in ("*", match_arg_key(key))
+                if arg in rules and "denies" in rules[arg]
+            ]
+            patterns = [rule["denies"] for rule in constraints]
+            if matches(key, patterns):
+                continue
+            if any("within" in rule or "outside" in rule for rule in constraints):
+                resolved = _resolved_path(value)
+                if resolved is not None and matches(resolved, patterns):
+                    result[key] = "[REDACTED]"
+                    continue
+            result[key] = redact_value(value, patterns) if patterns else value
+        return result
+
+    policy.redact_audit = redact_audit  # type: ignore[attr-defined]
     policy.validate_final = validate_final  # type: ignore[attr-defined]
     return policy

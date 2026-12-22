@@ -77,3 +77,28 @@ def test_invalid_arguments_are_denied_before_copy():
     nested.append(nested)
     for args in (["a"], {"x": nested}, {"x": [0] * 50_000}, {"x": "한" * 1_500_000}):
         assert wall.check("x", args).effect is Effect.DENY
+
+
+@pytest.mark.parametrize("phase", ["recheck", "validate_final"])
+def test_late_policy_exceptions_deny(phase):
+    from cheoyong.audit import AuditLog
+    from cheoyong.policies import arg_rules, sensitive
+
+    def broken(call):
+        raise AttributeError("late policy failure")
+
+    def policy(call):
+        return None
+
+    setattr(policy, phase, broken)
+    rules = [policy]
+    args = {}
+    if phase == "recheck":
+        rules.append(sensitive(["Write"]))
+    else:
+        rules.append(arg_rules({"Write": {"text": {"denies": "fixture", "on_violation": "redact"}}}))
+        args = {"text": "fixture"}
+    audit = AuditLog()
+    wall = Cheoyong(rules, default=Effect.ALLOW, audit=audit, escalate=lambda *_: True)
+    assert wall.check("Write", args).policy == "policy_error"
+    assert audit.records[0]["effect"] == "deny"

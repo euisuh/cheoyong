@@ -1,0 +1,7 @@
+# Observe tool attempts while Claude Code keeps its normal permissions.
+version: 1
+default: allow
+audit:
+  redact: [content, old_string, new_string, command, prompt, pattern, password, token, api_key, authorization, cookie]
+cases:
+  - {tool: Read, args: {file_path: $cwd/notes.txt}, expect: allow}

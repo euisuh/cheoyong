@@ -209,3 +209,25 @@ def test_failed_commit_audits_the_returned_deny(tmp_path, monkeypatch):
     wall.audit = AuditLog()
     assert wall.check("send", {}).policy == "state_error"
     assert [record["effect"] for record in wall.audit.records] == ["deny"]
+
+
+def test_policy_files_and_rate_settings_isolate_persistent_windows(tmp_path, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr("cheoyong.policies.time.time", clock)
+    strict, other = (tmp_path / name for name in ("strict.yaml", "other.yaml"))
+    body = (
+        "version: 1\ndefault: allow\ntools:\n"
+        "  send:\n    rate_limit: {max: 1, per_seconds: 3600}\n"
+    )
+    strict.write_text(body)
+    other.write_text(body)
+    assert _hook_like_check((strict, tmp_path)) is Effect.ALLOW
+    assert _hook_like_check((other, tmp_path)) is Effect.ALLOW
+    clock.now = 10
+    other.write_text(body.replace("max: 1, per_seconds: 3600", "max: 100, per_seconds: 5, key: [session_id]"))
+    assert _hook_like_check((other, tmp_path)) is Effect.ALLOW
+    assert _hook_like_check((strict, tmp_path)) is Effect.DENY
+    strict.write_text(other.read_text())
+    assert _hook_like_check((strict, tmp_path)) is Effect.ALLOW
+    strict.write_text(body)
+    assert _hook_like_check((strict, tmp_path)) is Effect.DENY

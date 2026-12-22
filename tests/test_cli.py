@@ -97,3 +97,80 @@ def test_suggest_drafts_policy_that_passes_its_own_cases(tmp_path, capsys):
     policy.write_text(out)
     assert main(["test", str(policy)]) == 0
     assert main(["check", str(policy), "Read", '{"file_path": "/etc/passwd"}']) == 2
+
+
+def test_init_write_preserves_settings_and_installs_observe_once(tmp_path, monkeypatch):
+    from pathlib import Path
+    import shlex
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("cheoyong.__main__.shutil.which", lambda _: "/bin/cheoyong-hook")
+    directory = tmp_path / ".claude"
+    directory.mkdir()
+    settings = directory / "settings.json"
+    original = {"permissions": {"deny": ["Bash"]}, "hooks": {"PreToolUse": [
+        {"matcher": "Read", "hooks": [{"type": "command", "command": "other-hook"}]},
+    ]}}
+    settings.write_text(json.dumps(original))
+    assert main(["init", "--observe", "--write"]) == 0
+    assert main(["init", "--observe", "--write"]) == 0
+    merged = json.loads(settings.read_text())
+    assert merged["permissions"] == original["permissions"]
+    existing, added = merged["hooks"]["PreToolUse"]
+    assert existing == original["hooks"]["PreToolUse"][0]
+    policy = shlex.split(added["hooks"][0]["command"])[2]
+    assert Path(policy).name == "cheoyong-observe.yaml"
+    assert json.loads(settings.with_suffix(".json.bak").read_text()) == original
+    assert main(["test", policy]) == 0
+    assert main(["check", policy, "Unlisted", "{}"]) == 0
+
+
+def test_suggest_uses_synthetic_values(tmp_path, capsys):
+    log = tmp_path / "audit.jsonl"
+    log.write_text(json.dumps({"tool": "Fetch", "effect": "allow", "args": {
+        "url": "https://u:fixture-password@example.org/private?token=fixture-token",
+        "payload": {"password": "fixture-nested"},
+        "file": "/project/fixture-file",
+    }}))
+    assert main(["suggest", str(log)]) == 0
+    draft = capsys.readouterr().out
+    assert "fixture-" not in draft
+    assert "https://example.org/" in draft
+    assert "/project" in draft
+    policy = tmp_path / "draft.yaml"
+    policy.write_text(draft)
+    assert main(["test", str(policy)]) == 0
+
+
+def test_replay_compares_decisions_at_original_intervals_without_writes(tmp_path, capsys):
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "version: 1\ndefault: deny\naudit: {path: candidate.jsonl}\n"
+        "tools: {Read: {allow: true, rate_limit: {max: 1, per_seconds: 3}}}\n"
+    )
+    log = tmp_path / "audit.jsonl"
+    rows = [
+        {"ts": f"2026-01-01T12:00:0{second}Z", "context": {}, "effect": "allow",
+         "tool": "Read", "args": {}}
+        for second in (0, 1, 6, 7)
+    ]
+    rows[-1]["args_redacted"] = True
+    original = "\n".join(map(json.dumps, rows))
+    log.write_text(original)
+    assert main(["replay", str(policy), str(log)]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "checked": 3, "skipped": 1,
+        "changes": [{"tool": "Read", "policy": "rate_limit:read", "from": "allow", "to": "deny", "count": 1}],
+    }
+    assert log.read_text() == original
+    assert not (tmp_path / "candidate.jsonl").exists()
+
+
+def test_cwd_expansion_reaches_nested_case_args(tmp_path):
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "version: 1\ndefault: allow\n"
+        "tools: {Read: {args: {files: {denies: '^/'}}}}\n"
+        "cases: [{tool: Read, args: {files: [{path: $cwd/notes.txt}]}, expect: deny}]\n"
+    )
+    assert main(["test", str(policy), "--cwd", str(tmp_path)]) == 0
