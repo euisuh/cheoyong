@@ -1,6 +1,7 @@
 # Changelog
 
 ## 0.2.0 — 2026-12-22
+- Add `cheoyong-hook --shadow` to audit decisions without blocking.
 - Add backed-up hook setup with `init --write`, an observation template with `init --observe`, and audit decision replay.
 - Isolate persistent rate limits by policy, bound hook input, and redact deny-pattern matches from audit arguments.
 - Add `cheoyong init` for Claude Code setup and `cheoyong audit` for per-session summaries.

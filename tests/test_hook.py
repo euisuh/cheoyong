@@ -217,3 +217,13 @@ def test_hook_denies_oversized_tool_name(monkeypatch, capsys):
 
     code, _, stderr = run(monkeypatch, capsys, event("x" * (MAX_TOOL_NAME_LENGTH + 1)))
     assert code == 2 and "normalization" in stderr
+
+
+def test_shadow_mode_reports_but_never_blocks(monkeypatch, capsys, tmp_path) -> None:
+    audit = tmp_path / "a.jsonl"
+    monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="rm -rf /")))
+    code = main(["--policy", POLICY, "--shadow", "--audit", str(audit), "--state-dir", str(tmp_path)])
+    out = capsys.readouterr()
+    assert (code, out.out) == (0, "")
+    assert "would deny" in out.err
+    assert json.loads(audit.read_text().splitlines()[0])["effect"] == "deny"

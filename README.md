@@ -165,6 +165,7 @@ Add a `cases:` list of `{tool, args, expect}` (`allow`, `deny` or `escalate`) to
 1. **Observe.** Run `cheoyong init --observe --write` on a fresh setup. This installs the [observation policy](examples/claude-code/observe.yaml), which allows tool attempts under Cheoyong while Claude Code still applies its own permissions. If a Cheoyong hook already exists, run `cheoyong init --observe` and replace its hook entry manually. The log at `~/.claude/cheoyong-audit.jsonl` can still contain sensitive arguments. Keep it private.
 2. **Suggest.** Run `cheoyong suggest ~/.claude/cheoyong-audit.jsonl > candidate.yaml`. The draft allows observed tools, infers path roots and URL hosts, and generates synthetic test inputs. Review the inferred roots, hosts, and argument rules.
 3. **Test.** Run `cheoyong test candidate.yaml`. Then run `cheoyong replay candidate.yaml ~/.claude/cheoyong-audit.jsonl` to see changed decisions grouped by tool and candidate rule. Replay uses recorded timestamps, the current filesystem, and fresh in-memory windows. It skips redacted and rewritten inputs, so omitted calls can change rate-limit results. It compares hook decisions without executing tools or simulating approval.
+   To test a candidate on live traffic first, point the hook at it with `--shadow`: decisions are audited and would-be denials print to stderr, but nothing is blocked.
 4. **Enforce.** Update the installed hook's `--policy` to the absolute path of the tested candidate and keep Claude Code's own permissions enabled.
 
 ## Integration

@@ -34,6 +34,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--audit", type=Path, help="fallback JSONL path when the policy has no audit.path")
     parser.add_argument("--rewrite-input", action="store_true", help="return rewritten inputs to Claude Code")
+    parser.add_argument(
+        "--shadow",
+        action="store_true",
+        help="log decisions and report would-be denials on stderr, but never block or ask",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -59,6 +64,10 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:  # noqa: BLE001 - every failure must block
         print("cheoyong: hook error, blocking invalid event or configuration", file=sys.stderr)
         return 2
+    if args.shadow:
+        if decision.effect is not Effect.ALLOW:
+            print(f"cheoyong (shadow): would {decision.effect.value} by {decision.policy}", file=sys.stderr)
+        return 0
     if decision.effect is Effect.DENY:
         reason = "invalid tool input" if decision.policy == "normalization" else decision.reason
         print(f"cheoyong: denied by {decision.policy}: {reason}", file=sys.stderr)
