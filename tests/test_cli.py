@@ -29,3 +29,52 @@ def test_test_command_runs_cases(tmp_path, capsys):
     assert "FAIL other" in capsys.readouterr().out
     policy.write_text(body.replace("expect: deny", "expect: maybe"))
     assert main(["test", str(policy)]) == 1
+
+
+def test_empty_cases_exit_nonzero(tmp_path, capsys):
+    policy = tmp_path / "policy.yaml"
+    policy.write_text("version: 1\ndefault: deny\n")
+    assert main(["test", str(policy)]) == 2
+    assert "No policy cases found" in capsys.readouterr().err
+
+
+def test_init_prints_hook_and_preserves_settings_and_policy(tmp_path, monkeypatch, capsys):
+    import shlex
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    hook = tmp_path / "bin with spaces" / "cheoyong-hook"
+    monkeypatch.setattr("cheoyong.__main__.shutil.which", lambda name: str(hook))
+    directory = tmp_path / ".claude"
+    directory.mkdir()
+    settings = directory / "settings.json"
+    settings.write_text('{"existing": true}')
+    assert main(["init"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    entry = output["hooks"]["PreToolUse"][0]["hooks"][0]
+    policy = directory / "cheoyong-policy.yaml"
+    assert shlex.split(entry["command"])[:3] == [str(hook), "--policy", str(policy)]
+    assert entry["onFailure"] == "block"
+    assert main(["test", str(policy), "--cwd", str(tmp_path)]) == 0
+    policy.write_text("# customized")
+    assert main(["init"]) == 0
+    assert policy.read_text() == "# customized"
+    assert settings.read_text() == '{"existing": true}'
+
+
+def test_audit_summarizes_without_printing_arguments(tmp_path, capsys):
+    path = tmp_path / "audit.jsonl"
+    entries = [
+        {"tool": "Write", "effect": "deny", "policy": "rate_limit:write", "context": {"session_id": "A"}},
+        {"tool": "Read", "effect": "allow", "policy": "default", "context": {"session_id": "B"}},
+        {"tool": "Write", "effect": "escalate", "policy": "sensitive:write", "context": {"session_id": "A"}},
+    ]
+    path.write_text("\n".join(json.dumps(entry | {"args": {"data": "CANARY"}}) for entry in entries))
+    assert main(["audit", str(path)]) == 0
+    output = capsys.readouterr().out
+    assert "CANARY" not in output
+    first, second = json.loads(output)
+    assert first["tools"] == {"Write": 2}
+    assert first["effects"] == {"deny": 1, "escalate": 1, "escalated": 1}
+    assert first["denies_by_policy"] == {"rate_limit:write": 1}
+    assert second["session_id"] == "B"

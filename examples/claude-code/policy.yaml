@@ -9,12 +9,13 @@ tools:
   Read:
     allow: true
     args:
-      file_path: &project_read
-        type: str
+      file_path:
+        <<: &project_read
+          type: str
+          within: [$cwd]
+          outside: [~/.ssh, ~/.aws, ~/.env, $cwd/.ssh, $cwd/.aws, $cwd/.env]
+          denies: '(^|/)(\.env|\.ssh|\.aws|id_rsa)'
         required: true
-        within: [$cwd]
-        outside: [~/.ssh, ~/.aws, ~/.env, $cwd/.ssh, $cwd/.aws, $cwd/.env]
-        denies: '(^|/)(\.env|\.ssh|\.aws|id_rsa)'
       "*": {}
   Glob:
     allow: true
@@ -31,12 +32,16 @@ tools:
   Write:
     allow: true
     args:
-      file_path: {type: str, required: true, within: [$cwd]}
+      file_path: &project_write
+        type: str
+        required: true
+        within: [$cwd]
+        outside: [$cwd/.git, $cwd/.claude, $cwd/.vscode, $cwd/.envrc]
       "*": {}
   Edit:
     allow: true
     args:
-      file_path: {type: str, required: true, within: [$cwd]}
+      file_path: *project_write
       "*": {}
   WebFetch:
     allow: true
@@ -68,3 +73,10 @@ cases:
   - {tool: Grep, args: {pattern: ".", path: ~/.ssh}, expect: deny}
   - {tool: Read, args: {file_path: ~/.ssh/id_rsa}, expect: deny}
   - {tool: mcp__x__y, args: {}, expect: deny}
+  - {tool: Glob, args: {pattern: "**/*.py"}, expect: allow}
+  - {tool: Grep, args: {pattern: foo}, expect: allow}
+  - {tool: Write, args: {file_path: $cwd/.git/hooks/pre-commit}, expect: deny}
+  - {tool: Edit, args: {file_path: $cwd/.claude/settings.json}, expect: deny}
+  - {tool: Write, args: {file_path: $cwd/.vscode/settings.json}, expect: deny}
+  - {tool: Edit, args: {file_path: $cwd/.envrc}, expect: deny}
+  - {tool: Write, args: {file_path: $cwd/notes.txt}, expect: allow}

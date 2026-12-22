@@ -72,3 +72,10 @@ def test_broken_policy_makes_self_check_fail(tmp_path, monkeypatch, capsys) -> N
         == 1
     )
     assert "mismatch: unauthorized_purchase" in capsys.readouterr().out
+
+
+def test_demo_refuses_to_overwrite_existing_audit(tmp_path):
+    audit = tmp_path / "audit.jsonl"
+    audit.write_text("existing")
+    assert main(["--audit", str(audit)]) == 1
+    assert audit.read_text() == "existing"

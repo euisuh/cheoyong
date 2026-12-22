@@ -1,5 +1,5 @@
 from collections.abc import Callable, Iterable, Sequence
-from copy import deepcopy
+from dataclasses import replace
 import json
 import math
 import os
@@ -190,6 +190,7 @@ def rate_limit(
             now = clock()
             current(call, now).append(now)
 
+    policy.recheck = policy  # type: ignore[attr-defined]
     policy.commit = commit  # type: ignore[attr-defined]
     policy.store = store  # type: ignore[attr-defined]
     return policy
@@ -243,14 +244,17 @@ def _redact(value: Any, pattern: re.Pattern[str]) -> Any:
 _HOSTNAME = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*")
 
 
-def _host(value: str) -> str | None:
+def _host(value: str, schemes: Sequence[str] = ("http", "https")) -> str | None:
     try:
         if "://" in value:
             if "\\" in value:
                 # urlsplit reads http://evil.com\@example.com as example.com;
                 # requests and browsers treat "\" as "/" and go to evil.com.
                 return None
-            host = urlsplit(value).hostname
+            url = urlsplit(value)
+            if url.scheme not in schemes:
+                return None
+            host = url.hostname
         elif value.count("@") == 1:
             host = value.rsplit("@", 1)[1]
         else:
@@ -315,6 +319,9 @@ def arg_rules(rules: dict) -> Policy:
         for raw_arg, constraint in arg_map.items():
             arg = raw_arg if raw_arg == "*" else match_arg_key(raw_arg)
             item = dict(constraint)
+            item["raw_arg"] = raw_arg
+            if "schemes" in item:
+                item["schemes"] = tuple(scheme.lower() for scheme in item["schemes"])
             if "matches" in item and "$cwd" not in item["matches"]:
                 item["matches"] = re.compile(item["matches"])
             if "denies" in item:
@@ -340,17 +347,14 @@ def arg_rules(rules: dict) -> Policy:
         raw_arg: str,
         value: Any,
         constraint: dict[str, Any],
+        replacements: dict[str, Any],
         *,
         final: bool,
     ) -> Decision | None:
         raw_value: Any = call.args.get(raw_arg)
-        if constraint.get("required") and value is None:
+        if value is None and constraint.get("required"):
             return violation(call, arg, "required")
-        if value is None and raw_arg in call.args:
-            for key in ("within", "outside"):
-                if key in constraint:
-                    return violation(call, arg, key)
-        if value is None:
+        if raw_arg not in call.args:
             return None
         type_name = constraint.get("type")
         if type_name:
@@ -402,22 +406,10 @@ def arg_rules(rules: dict) -> Policy:
                 for item in (*_strings(value), *_strings(raw_value))
             ):
                 if not final and constraint.get("on_violation") == "redact":
-                    args = deepcopy(call.args)
-                    args[raw_arg] = _redact(args[raw_arg], pattern)
-                    redaction = Decision(
-                        Effect.ALLOW,
-                        "denies violation redacted input",
-                        f"arg_rules:{call.norm_tool}.{arg}",
-                        args,
-                        rewrite_only=True,
-                    )
                     value = _redact(value, pattern)
+                    replacements[raw_arg] = value
                 else:
                     return violation(call, arg, "denies")
-            else:
-                redaction = None
-        else:
-            redaction = None
         if "allow_hosts" in constraint:
             values = value if type_name == "list" else [value]
             if not values or any(not isinstance(item, str) for item in values):
@@ -427,11 +419,15 @@ def arg_rules(rules: dict) -> Policy:
                     "," in item or any(char.isspace() for char in item)
                 ):
                     return violation(call, arg, "allow_hosts")
-                host = _host(item)
+                host = _host(item, constraint.get("schemes", ("http", "https")))
                 if host is None or not _host_allowed(host, constraint["allow_hosts"]):
                     return violation(call, arg, "allow_hosts")
         for key in ("within", "outside"):
             if key in constraint:
+                if key == "within" and isinstance(value, str) and not os.path.isabs(value):
+                    return replace(
+                        violation(call, arg, key), reason="within: value must be an absolute path"
+                    )
                 resolved = _resolved_path(value)
                 roots = [_root(root, call.context) for root in constraint[key]]
                 if resolved is None or any(root is None for root in roots):
@@ -439,7 +435,7 @@ def arg_rules(rules: dict) -> Policy:
                 inside = any(_contains(root, resolved) for root in roots if root is not None)
                 if inside != (key == "within"):
                     return violation(call, arg, key)
-        return redaction
+        return None
 
     def policy(call: ToolCall, *, final: bool = False) -> Decision | None:
         raw_by_norm = {match_arg_key(key): key for key in call.args}
@@ -464,23 +460,29 @@ def arg_rules(rules: dict) -> Policy:
                     targets = tuple(values_by_norm.items())
                 else:
                     targets = ((arg, values_by_norm.get(arg)),)
+                replacements: dict[str, Any] = {}
                 for target, value in targets:
-                    raw_arg = raw_by_norm.get(target, target)
-                    result = check_constraint(call, target, raw_arg, value, constraint, final=final)
-                    if result is not None and result.effect is Effect.DENY:
-                        return result
+                    raw_arg = raw_by_norm.get(target, constraint["raw_arg"])
+                    if arg != "*" and raw_arg != constraint["raw_arg"]:
+                        return violation(call, target, "unexpected argument")
+                    result = check_constraint(
+                        call, target, raw_arg, value, constraint, replacements, final=final
+                    )
                     if result is not None:
-                        redaction = result
-                        call = ToolCall(call.tool, result.args, call.context)
-                        values_by_norm = {
-                            match_arg_key(key): value
-                            for key, value in call.norm_args.items()
-                        }
+                        return replace(result, args=call.args | replacements)
+                if replacements:
+                    call = replace(call, args=call.args | replacements)
+                    values_by_norm = {match_arg_key(key): value for key, value in call.norm_args.items()}
+                    redaction = Decision(
+                        Effect.ALLOW,
+                        "denies violation redacted input",
+                        f"arg_rules:{call.norm_tool}.{match_arg_key(next(reversed(replacements)))}",
+                        call.args,
+                        rewrite_only=True,
+                    )
             if tool != "*" and tool in prepared and "*" not in tool_rules:
                 # Fail closed on argument smuggling: a tool with argument rules
-                # accepts only the exact argument names it lists. "TO" or a
-                # Cyrillic "tо" still hit the "to" rule above, but the tool
-                # would receive them under a different name, so deny here too.
+                # accepts only the exact argument names it lists.
                 # Add "*": {} to opt out.
                 for raw_key in call.args:
                     if raw_key not in names[tool]:

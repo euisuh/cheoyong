@@ -35,6 +35,7 @@ _ARG_KEYS = {
     "matches",
     "denies",
     "allow_hosts",
+    "schemes",
     "on_violation",
     "within",
     "outside",
@@ -85,6 +86,16 @@ def _validate_constraint(value: Any, path: str) -> dict[str, Any]:
         )
     ):
         raise _error(f"{path}.allow_hosts", "must be a list of non-empty strings")
+    if "schemes" in constraint and (
+        "allow_hosts" not in constraint
+        or not isinstance(constraint["schemes"], list)
+        or not constraint["schemes"]
+        or any(
+            not isinstance(scheme, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9+.-]*", scheme)
+            for scheme in constraint["schemes"]
+        )
+    ):
+        raise _error(f"{path}.schemes", "requires allow_hosts and a non-empty list of URL schemes")
     for key in ("within", "outside"):
         if key in constraint and (
             not isinstance(constraint[key], list)

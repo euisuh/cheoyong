@@ -134,3 +134,25 @@ def test_large_audit_record_uses_one_append(tmp_path, monkeypatch):
     )
     assert len(sizes) == 1
     assert sizes[0] > 8192
+
+
+def test_invalid_tool_name_is_audited_as_normalization_deny():
+    audit = AuditLog()
+    wall = cheoyong.Cheoyong([], default=Effect.ALLOW, audit=audit)
+    assert wall.check(1, {}).policy == "normalization"
+    assert audit.records[0]["effect"] == "deny"
+
+
+def test_audit_logs_only_final_rewritten_args():
+    from cheoyong.policies import arg_rules
+
+    audit = AuditLog(redact=["private"])
+    rule = arg_rules({"write": {"*": {"denies": "CANARY", "on_violation": "redact"}}})
+    wall = cheoyong.Cheoyong([rule], default=Effect.ALLOW, audit=audit)
+    args = {"title": "CANARY", "body": ["CANARY"], "private": "other"}
+    assert wall.check("write", args).effect is Effect.ALLOW
+    assert audit.records[0]["rewritten"] is True
+    assert audit.records[0]["args"] == {
+        "title": "[REDACTED]", "body": ["[REDACTED]"], "private": "<redacted>"
+    }
+    assert args["body"] == ["CANARY"]

@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-22
+- Add `cheoyong init` for Claude Code setup and `cheoyong audit` for per-session summaries.
+- Keep approval prompts outside the rate-limit lock and charge quota for deferred prompts.
+- Require exact declared argument names, validate explicit nulls, and limit URL schemes by default.
+- Batch wildcard redactions, audit final decisions after persistence, and create demo logs exclusively.
+- Harden the example write policy, allow pathless Glob and Grep, and enforce example cases in CI.
 - `cheoyong test POLICY` runs a policy's `cases:` block.
 - `cheoyong.load_policy_file` forwards all arguments (including `state_dir`).
 - PyPI metadata: keywords, classifiers, issue and changelog URLs.

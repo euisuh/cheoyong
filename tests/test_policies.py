@@ -1,6 +1,6 @@
 import pytest
 
-from cheoyong import Effect, Cheoyong
+from cheoyong import Effect, Cheoyong, ToolCall
 from cheoyong.policies import arg_rules
 
 
@@ -235,3 +235,49 @@ def test_final_rewrite_revalidates_earlier_constraints():
     decision = wall.check("send_email", {"body": "X"})
     assert decision.effect is Effect.DENY
     assert "max_len" in decision.reason
+
+
+@pytest.mark.parametrize("constraint", [{"type": "str"}, {"enum": ["active"]}])
+def test_optional_constraint_distinguishes_absent_from_null(constraint):
+    wall = Cheoyong([arg_rules({"t": {"status": constraint}})], default=Effect.ALLOW)
+    assert wall.check("t", {}).effect is Effect.ALLOW
+    assert wall.check("t", {"status": None}).effect is Effect.DENY
+
+
+def test_declared_names_remain_exact_with_wildcard():
+    rule = arg_rules({"t": {"path": {"type": "str"}, "*": {}}})
+    wall = Cheoyong([rule], default=Effect.ALLOW)
+    assert wall.check("t", {"path": "ok", "extra": 1}).effect is Effect.ALLOW
+    assert wall.check("t", {"PATH": "ok"}).effect is Effect.DENY
+
+
+@pytest.mark.parametrize(("url", "schemes", "expected"), [
+    ("https://example.com/", None, Effect.ALLOW),
+    ("file://example.com/test", None, Effect.DENY),
+    ("ftp://example.com/test", None, Effect.DENY),
+    ("ftp://example.com/test", ["ftp"], Effect.ALLOW),
+    ("https://example.com/", ["ftp"], Effect.DENY),
+])
+def test_host_allowlist_checks_url_scheme(url, schemes, expected):
+    rule = {"allow_hosts": ["example.com"]}
+    if schemes is not None:
+        rule["schemes"] = schemes
+    wall = Cheoyong([arg_rules({"fetch": {"url": rule}})], default=Effect.ALLOW)
+    assert wall.check("fetch", {"url": url}).effect is expected
+
+
+def test_wildcard_redaction_normalizes_once_for_all_matches(monkeypatch):
+    from cheoyong import types
+
+    normalize = types.normalize_args
+    calls = []
+
+    def count(args):
+        calls.append(len(args))
+        return normalize(args)
+
+    monkeypatch.setattr(types, "normalize_args", count)
+    rule = arg_rules({"t": {"*": {"denies": "CANARY", "on_violation": "redact"}}})
+    result = rule(ToolCall("t", {f"key{i}": "CANARY" for i in range(200)}, {}))
+    assert set(result.args.values()) == {"[REDACTED]"}
+    assert calls == [200, 200]

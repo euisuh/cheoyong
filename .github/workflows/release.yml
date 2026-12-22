@@ -3,14 +3,12 @@ name: Release
 on:
   push:
     tags: ['cheoyong-v*']
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   build:
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -34,6 +32,7 @@ jobs:
       - run: python -m ruff check .
       - run: python -m mypy cheoyong
       - run: python -m pytest -q
+      - run: cheoyong test examples/claude-code/policy.yaml
       - run: python -m build
       - run: python -m twine check dist/*
       - uses: actions/upload-artifact@v7

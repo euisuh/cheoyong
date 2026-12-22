@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cheoyong"
-version = "0.1.0"
+version = "0.2.0"
 description = "Policy enforcement between an LLM agent and its tools"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,6 +34,9 @@ Changelog = "https://github.com/euisuh/cheoyong/blob/main/CHANGELOG.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["cheoyong"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"examples/claude-code/policy.yaml" = "cheoyong/claude_code_policy.yaml"
 
 [tool.ruff]
 target-version = "py310"

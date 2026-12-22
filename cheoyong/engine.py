@@ -1,5 +1,5 @@
 from collections.abc import Callable, Iterable
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -95,11 +95,9 @@ class Cheoyong:
         defer_escalation: bool = False,
     ) -> Decision:
         try:
-            with self._commit_lock:
-                return self._check(tool, args, context, allow_rewrite, defer_escalation)
+            return self._check(tool, args, context, allow_rewrite, defer_escalation)
         except (OSError, ValueError) as exc:
-            # Rate-limit state could not be locked, read, or saved: fail closed.
-            return Decision(Effect.DENY, f"state_error: {exc!r}", "state_error", args)
+            return Decision(Effect.DENY, f"audit_error: {exc!r}", "audit_error", args)
 
     def _check(
         self,
@@ -112,111 +110,126 @@ class Cheoyong:
         started = perf_counter()
         incoming_args: dict[str, Any] = {}
         rewritten = False
+        audit_args: dict[str, Any] | None = None
         copied_context = dict(context or {})
         decision: Decision | None = None
         error: str | None = None
         escalated = False
         approved: bool | None = None
         try:
-            try:
-                bound_args(args)
-                incoming_args = args
-                call = ToolCall(tool, args, copied_context)
-                call = replace(call, args=deepcopy(args))
-            except NormalizationError as exc:
-                decision = Decision(
-                    Effect.DENY, str(exc), "normalization", {}
-                )
-                return decision
-            decided: Decision | None = None
-            rewrite: Decision | None = None
-            escalation: Decision | None = None
-
-            for policy in self.policies:
+            with ExitStack() as transaction:
+                transaction.enter_context(self._commit_lock)
                 try:
-                    result = policy(call)
-                    if result is None:
-                        continue
-                    rewritten |= call.args != result.args
-                    call = replace(call, args=result.args)
-                    if result.effect is Effect.DENY:
-                        decided = result
+                    if type(tool) is not str:
+                        raise NormalizationError("tool name must be a string")
+                    bound_args(args)
+                    incoming_args = args
+                    call = ToolCall(tool, args, copied_context)
+                    call = replace(call, args=deepcopy(args))
+                except NormalizationError as exc:
+                    decision = Decision(
+                        Effect.DENY, str(exc), "normalization", {}
+                    )
+                    return decision
+                decided: Decision | None = None
+                rewrite: Decision | None = None
+                escalation: Decision | None = None
+
+                for policy in self.policies:
+                    try:
+                        result = policy(call)
+                        if result is None:
+                            continue
+                        rewritten |= call.args != result.args
+                        call = replace(call, args=result.args)
+                        if result.effect is Effect.DENY:
+                            decided = result
+                            break
+                        if result.effect is Effect.ESCALATE:
+                            escalation = result
+                            escalated = True
+                        elif result.rewrite_only:
+                            rewrite = result
+                        else:
+                            decided = result
+                    except Exception as exc:
+                        error = repr(exc)
+                        decided = Decision(
+                            Effect.DENY,
+                            f"policy_error: {error}",
+                            "policy_error",
+                            call.args,
+                        )
                         break
-                    if result.effect is Effect.ESCALATE:
-                        escalation = result
-                        escalated = True
-                    elif result.rewrite_only:
-                        rewrite = result
-                    else:
-                        decided = result
+
+                if decided is not None and decided.effect is Effect.DENY:
+                    decision = decided
+                    return decision
+                if rewritten:
+                    for policy in self.policies:
+                        validate = getattr(policy, "validate_final", None)
+                        if validate is not None and (failure := validate(call)) is not None:
+                            decision = failure
+                            return decision
+                    audit_args = call.args
+                    if not allow_rewrite:
+                        decision = Decision(
+                            Effect.DENY, "rewrote the input; blocking",
+                            rewrite.policy if rewrite else "rewrite", call.args,
+                        )
+                        return decision
+                if escalation is not None:
+                    escalation = replace(escalation, args=call.args)
+                    decision = escalation
+                    if not defer_escalation:
+                        transaction.close()
+                        try:
+                            approved = self.escalate(deepcopy(call), deepcopy(escalation)) is True
+                            decision = replace(
+                                escalation,
+                                effect=Effect.ALLOW if approved else Effect.DENY,
+                                reason=f"escalation {'approved' if approved else 'denied'}: {escalation.reason}",
+                            )
+                        except Exception as exc:
+                            error = repr(exc)
+                            approved = False
+                            decision = replace(
+                                escalation, effect=Effect.DENY, reason=f"escalation_error: {error}"
+                            )
+                        if approved:
+                            transaction.enter_context(self._commit_lock)
+                            for policy in self.policies:
+                                recheck = getattr(policy, "recheck", None)
+                                if recheck is not None and (failure := recheck(call)) is not None:
+                                    decision = failure
+                                    return decision
+                if decision is None:
+                    decision = decided or Decision(
+                        self.default,
+                        rewrite.reason if rewrite else "default",
+                        rewrite.policy if rewrite else "default",
+                        call.args,
+                    )
+                if decision.effect is Effect.DENY:
+                    return decision
+                decision = replace(decision, args=call.args)
+                try:
+                    for policy in self.policies:
+                        commit = getattr(policy, "commit", None)
+                        if commit is not None:
+                            commit(call)
                 except Exception as exc:
                     error = repr(exc)
-                    decided = Decision(
+                    decision = Decision(
                         Effect.DENY,
                         f"policy_error: {error}",
                         "policy_error",
                         call.args,
                     )
-                    break
-
-            if decided is not None and decided.effect is Effect.DENY:
-                decision = decided
                 return decision
-            if rewritten:
-                for policy in self.policies:
-                    validate = getattr(policy, "validate_final", None)
-                    if validate is not None and (failure := validate(call)) is not None:
-                        decision = failure
-                        return decision
-                if not allow_rewrite:
-                    decision = Decision(
-                        Effect.DENY, "rewrote the input; blocking",
-                        rewrite.policy if rewrite else "rewrite", call.args,
-                    )
-                    return decision
-            if escalation is not None:
-                escalation = replace(escalation, args=call.args)
-                if defer_escalation:
-                    decision = escalation
-                    return decision
-                try:
-                    approved = self.escalate(call, escalation) is True
-                    decision = replace(
-                        escalation,
-                        effect=Effect.ALLOW if approved else Effect.DENY,
-                        reason=f"escalation {'approved' if approved else 'denied'}: {escalation.reason}",
-                    )
-                except Exception as exc:
-                    error = repr(exc)
-                    approved = False
-                    decision = replace(
-                        escalation,
-                        effect=Effect.DENY,
-                        reason=f"escalation_error: {error}",
-                    )
-            if decision is None:
-                decision = decided or Decision(
-                    self.default,
-                    rewrite.reason if rewrite else "default",
-                    rewrite.policy if rewrite else "default",
-                    call.args,
-                )
-            if decision.effect is not Effect.ALLOW:
-                return decision
-            decision = replace(decision, args=call.args)
-            try:
-                for policy in self.policies:
-                    commit = getattr(policy, "commit", None)
-                    if commit is not None:
-                        commit(call)
-            except Exception as exc:
-                error = repr(exc)
-                decision = Decision(
-                    Effect.DENY,
-                    f"policy_error: {error}",
-                    "policy_error",
-                    call.args,
-                )
+        except (OSError, ValueError) as exc:
+            error = repr(exc)
+            decision = Decision(Effect.DENY, f"state_error: {error}", "state_error", args)
             return decision
         finally:
             if self.audit is not None and decision is not None:
@@ -228,8 +241,9 @@ class Cheoyong:
                             "+00:00", "Z"
                         ),
                         "cheoyong_version": __version__,
-                        "tool": tool,
-                        "args": {} if rewritten else incoming_args,
+                        "tool": tool if type(tool) is str else None,
+                        "args": (audit_args or {}) if rewritten else incoming_args,
+                        **({"rewritten": True} if rewritten else {}),
                         "context": copied_context,
                         "effect": decision.effect.value,
                         "reason": decision.reason,

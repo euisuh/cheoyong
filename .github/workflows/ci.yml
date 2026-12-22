@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.14"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -29,6 +29,8 @@ jobs:
         run: python -m mypy cheoyong
       - name: Test
         run: python -m pytest -q
+      - name: Test the Claude Code example policy
+        run: cheoyong test examples/claude-code/policy.yaml
       - name: Run installed offline demo
         working-directory: ${{ runner.temp }}
         run: cheoyong-demo

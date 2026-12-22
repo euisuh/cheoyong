@@ -1,10 +1,15 @@
-"""Evaluate a sample tool call without running the tool or writing an audit log."""
+"""Configure the hook, evaluate policy cases, or summarize audit decisions."""
 
 import argparse
+from collections import Counter
 import json
+import os
 from pathlib import Path
+import shlex
+import shutil
 import sys
 
+from . import __version__
 from .engine import Cheoyong
 from .loader import load_cases, load_policy_file
 from .types import Effect, PolicyError
@@ -17,11 +22,21 @@ def _run_cases(policy: Path, cwd: Path) -> int:
     except (ValueError, PolicyError, RecursionError) as exc:
         print(exc, file=sys.stderr)
         return 1
+    if not cases:
+        print("No policy cases found", file=sys.stderr)
+        return 2
+    cwd = cwd.absolute()
     wall = Cheoyong(policies, default=default)
     failed = 0
     for case in cases:
+        tool_args = {
+            key: str(cwd) + value[4:]
+            if isinstance(value, str) and (value == "$cwd" or value.startswith("$cwd/"))
+            else value
+            for key, value in case["args"].items()
+        }
         got = wall.check(
-            case["tool"], case["args"], {"cwd": str(cwd.absolute())}, defer_escalation=True
+            case["tool"], tool_args, {"cwd": str(cwd)}, defer_escalation=True
         ).effect.value
         if got != case["expect"]:
             failed += 1
@@ -30,21 +45,101 @@ def _run_cases(policy: Path, cwd: Path) -> int:
     return 2 if failed else 0
 
 
+def _init() -> int:
+    hook = shutil.which("cheoyong-hook")
+    if hook is None:
+        print("cheoyong-hook executable was not found on PATH", file=sys.stderr)
+        return 1
+    directory = Path.home() / ".claude"
+    policy = directory / "cheoyong-policy.yaml"
+    template = Path(__file__).with_name("claude_code_policy.yaml")
+    if not template.is_file():
+        template = Path(__file__).resolve().parents[1] / "examples/claude-code/policy.yaml"
+    try:
+        content = template.read_bytes()
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            fd = os.open(policy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            print(f"Using existing policy at {policy}", file=sys.stderr)
+        else:
+            with os.fdopen(fd, "wb") as file:
+                file.write(content)
+    except OSError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+    command = shlex.join([
+        str(Path(hook).absolute()), "--policy", str(policy),
+        "--audit", str(directory / "cheoyong-audit.jsonl"), "--rewrite-input",
+    ])
+    print(f"Merge this hook into {directory / 'settings.json'}", file=sys.stderr)
+    print(json.dumps({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [
+        {"type": "command", "command": command, "onFailure": "block"}
+    ]}]}}, indent=2))
+    return 0
+
+
+def _audit(path: Path) -> int:
+    sessions: dict[str | None, tuple[Counter[str], Counter[str], Counter[str]]] = {}
+    try:
+        with path.open(encoding="utf-8") as file:
+            for number, line in enumerate(file, 1):
+                try:
+                    record = json.loads(line)
+                    session = record["context"].get("session_id")
+                    tool, effect, policy = record["tool"], record["effect"], record["policy"]
+                    if (
+                        (session is not None and not isinstance(session, str))
+                        or (tool is not None and not isinstance(tool, str))
+                        or effect not in ("allow", "deny", "escalate")
+                        or not isinstance(policy, str)
+                    ):
+                        raise ValueError("invalid record")
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    print(f"{path}:{number}: invalid audit record", file=sys.stderr)
+                    return 1
+                tools, effects, denies = sessions.setdefault(session, (Counter(), Counter(), Counter()))
+                tools[tool or "(unknown)"] += 1
+                effects[effect] += 1
+                if effect == "deny":
+                    denies[policy] += 1
+                if record.get("escalated") is True or effect == "escalate":
+                    effects["escalated"] += 1
+    except (OSError, UnicodeError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(json.dumps([
+        {"session_id": session, "tools": tools, "effects": effects, "denies_by_policy": denies}
+        for session, (tools, effects, denies) in sessions.items()
+    ], indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="cheoyong")
-    parser.add_argument("command", choices=["check", "test"])
-    parser.add_argument("policy", type=Path)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("command", choices=["check", "test", "init", "audit"])
+    parser.add_argument("path", nargs="?", type=Path, help="policy or audit log path")
     parser.add_argument("tool", nargs="?")
     parser.add_argument("args", nargs="?", help="tool arguments as JSON")
     parser.add_argument("--cwd", type=Path, default=Path.cwd(), help="project directory for path rules")
     args = parser.parse_args(argv)
+    if args.command == "init":
+        if args.path is not None:
+            parser.error("init takes no positional arguments")
+        return _init()
+    if args.path is None:
+        parser.error(f"{args.command} needs a path")
+    if args.command == "audit":
+        return _audit(args.path)
     if args.command == "test":
-        return _run_cases(args.policy, args.cwd)
+        return _run_cases(args.path, args.cwd)
     if args.tool is None or args.args is None:
         parser.error("check needs TOOL and ARGS")
     try:
         tool_args = json.loads(args.args)
-        policies, default, _ = load_policy_file(args.policy, audit_enabled=False)
+        policies, default, _ = load_policy_file(args.path, audit_enabled=False)
     except (ValueError, PolicyError, RecursionError) as exc:
         print(exc, file=sys.stderr)
         return 1

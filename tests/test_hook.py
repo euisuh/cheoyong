@@ -169,3 +169,36 @@ def test_opt_in_rewrites_and_preserves_pending_approval(
     assert records[1]["effect"] == ("escalate" if sensitive else "allow")
     assert records[1]["approved"] is None
     assert "FIXTURE" not in audit.read_text()
+
+
+def test_example_settings_hook_subprocess(tmp_path):
+    import shlex
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    example = Path(__file__).resolve().parents[1] / "examples/claude-code"
+    settings = json.loads((example / "settings.json").read_text())
+    hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]
+    command = shlex.split(hook["command"])
+    assert hook["onFailure"] == "block"
+    assert command[0].endswith("/cheoyong-hook")
+    command[command.index("--policy") + 1] = str(example / "policy.yaml")
+    command[command.index("--audit") + 1] = str(tmp_path / "audit.jsonl")
+    argv = [sys.executable, "-m", "cheoyong.hook", *command[1:], "--state-dir", str(tmp_path)]
+    for tool, args, status in (
+        ("Glob", {"pattern": "**/*.py"}, 0),
+        ("Write", {"file_path": str(tmp_path / ".git" / "hooks" / "pre-commit")}, 2),
+        ("Agent", {}, 0),
+    ):
+        payload = {**json.loads(event(tool, **args)), "cwd": str(tmp_path)}
+        result = subprocess.run(argv, input=json.dumps(payload), text=True, capture_output=True)
+        assert result.returncode == status
+        if tool == "Agent":
+            assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask"
+        else:
+            assert result.stdout == ""
+        if status == 2:
+            assert "denied by arg_rules:write.file_path" in result.stderr
+        else:
+            assert result.stderr == ""
