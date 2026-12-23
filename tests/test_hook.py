@@ -238,3 +238,20 @@ def test_policy_error_names_invalid_key(monkeypatch, capsys, tmp_path, flags, st
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "policy error: tools.Bash.bogus: unknown key" in captured.err
+
+
+@pytest.mark.parametrize(("payload", "message"), [
+    ('{"tool_input": {}}', "KeyError: 'tool_name'"),
+    ('{"tool_name": "Read"}', "KeyError: 'tool_input'"),
+    ('{"private": "fixture-private",', "JSONDecodeError: malformed JSON"),
+    ('["fixture-private"]', "TypeError: expected an event object"),
+    ('"fixture-private"', "ValueError: hook event exceeds 8 MiB"),
+])
+def test_hook_reports_sanitized_event_errors(payload, message, monkeypatch, capsys):
+    if "exceeds" in message:
+        monkeypatch.setattr("cheoyong.hook.MAX_EVENT_BYTES", 4)
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+    assert main(["--policy", POLICY]) == 2
+    output = capsys.readouterr()
+    assert message in output.err
+    assert "fixture-private" not in output.err

@@ -18,16 +18,20 @@ from .types import Decision, Effect, Policy, ToolCall, match_arg_key, normalize_
 
 
 def tool_allowlist(names: Iterable[str]) -> Policy:
-    allowed = frozenset(normalize_name(name) if name != "*" else name for name in names)
+    allowed = frozenset(names)
+    normalized = frozenset(map(normalize_name, allowed))
 
     def policy(call: ToolCall) -> Decision | None:
-        if "*" in allowed or call.norm_tool in allowed:
+        if "*" in allowed or call.tool in allowed:
             return Decision(
                 Effect.ALLOW,
                 f"tool {call.tool!r} is allowlisted",
                 "tool_allowlist",
                 call.args,
             )
+        if call.norm_tool in normalized:
+            # Reject aliases before a later sensitivity rule can authorize them.
+            return Decision(Effect.DENY, "tool name must match the allowlist exactly", "tool_allowlist", call.args)
         return None
 
     return policy
@@ -50,9 +54,7 @@ def tool_denylist(names: Iterable[str]) -> Policy:
 
 
 def sensitive(tools: Iterable[str]) -> Policy:
-    sensitive_tools = frozenset(
-        normalize_name(tool) if tool != "*" else tool for tool in tools
-    )
+    sensitive_tools = frozenset(map(normalize_name, tools))
 
     def policy(call: ToolCall) -> Decision | None:
         if "*" in sensitive_tools or call.norm_tool in sensitive_tools:
@@ -251,38 +253,65 @@ def _redact(value: Any, pattern: re.Pattern[str]) -> Any:
     return value
 
 
+def _enum_equal(value: Any, expected: Any) -> bool:
+    if type(value) is not type(expected):
+        return False
+    if isinstance(value, list):
+        return len(value) == len(expected) and all(
+            _enum_equal(item, choice) for item, choice in zip(value, expected)
+        )
+    if isinstance(value, dict):
+        return value.keys() == expected.keys() and all(
+            _enum_equal(item, expected[key]) for key, item in value.items()
+        )
+    return bool(value == expected)
+
+
 # LDH labels only. Anything else (backslash, ';', '@', IPv6 brackets) is a
 # parser-differential risk between urlsplit and the tool's HTTP/SMTP client.
 _HOSTNAME = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*")
 
 
-def _host(value: str, schemes: Sequence[str] = ("http", "https")) -> str | None:
+_HTTP_SCHEMES = ("http", "https")
+_MAILBOX_LOCAL = re.compile(r"[a-zA-Z0-9.!#$%&'*+=?^_`{|}~-]+")
+
+
+def _hostname(value: str) -> str | None:
     try:
-        if "://" in value:
-            if "\\" in value:
-                # urlsplit reads http://evil.com\@example.com as example.com;
-                # requests and browsers treat "\" as "/" and go to evil.com.
-                return None
-            url = urlsplit(value)
-            if url.scheme not in schemes:
-                return None
-            host = url.hostname
-        elif value.count("@") == 1:
-            host = value.rsplit("@", 1)[1]
-        else:
-            host = value
-        if not host or any(char.isspace() for char in host):
-            return None
-        host = idna.encode(host, uts46=True, std3_rules=True).decode("ascii")
+        host = idna.encode(value, uts46=True, std3_rules=True).decode("ascii")
         return host if _HOSTNAME.fullmatch(host) else None
     except (UnicodeError, ValueError):
         return None
 
 
+def _url_host(value: str, schemes: Sequence[str] = _HTTP_SCHEMES) -> str | None:
+    if "\\" in value or any(char.isspace() or unicodedata.category(char) == "Cc" for char in value):
+        return None
+    try:
+        url = urlsplit(value)
+        authority_host = url.netloc.rsplit("@", 1)[-1]
+        if (
+            url.scheme in schemes and authority_host and url.netloc.count("@") <= 1
+            and "[" not in authority_host and "]" not in authority_host
+        ):
+            _ = url.port  # Validate a supplied port.
+            return _hostname(url.hostname or "")
+    except ValueError:
+        pass
+    return None
+
+
+def _email_host(value: str) -> str | None:
+    local, _, domain = value.partition("@")
+    if _MAILBOX_LOCAL.fullmatch(local):
+        return _hostname(domain)
+    return None
+
+
 def _host_allowed(host: str, entries: tuple[str, ...]) -> bool:
     for entry in entries:
         suffix = entry.startswith(".")
-        candidate = _host(entry[1:] if suffix else entry)
+        candidate = _hostname(entry[1:] if suffix else entry)
         if candidate and (host.endswith(f".{candidate}") if suffix else host == candidate):
             return True
     return False
@@ -397,7 +426,7 @@ def arg_rules(rules: dict) -> Policy:
         type_name = constraint.get("type")
         if type_name:
             expected = _TYPES[type_name]
-            valid = type(value) is expected
+            valid = type(value) is expected or (expected is float and type(value) is int)
             if not valid:
                 return violation(call, arg, "type")
         if any(
@@ -415,7 +444,7 @@ def arg_rules(rules: dict) -> Policy:
                 too_long = True
             if too_long:
                 return violation(call, arg, "max_len")
-        if "enum" in constraint and value not in constraint["enum"]:
+        if "enum" in constraint and not any(_enum_equal(value, choice) for choice in constraint["enum"]):
             return violation(call, arg, "enum")
         if "matches" in constraint:
             pattern = constraint["matches"]
@@ -453,14 +482,14 @@ def arg_rules(rules: dict) -> Policy:
             if not values or any(not isinstance(item, str) for item in values):
                 return violation(call, arg, "allow_hosts")
             for item in values:
-                email = "@" in item and "://" not in item
-                if "," in item or any(
-                    char.isspace() or unicodedata.category(char) == "Cc"
-                    or (email and char in '<>;"\\')
-                    for char in item
-                ):
+                if "," in item:
                     return violation(call, arg, "allow_hosts")
-                host = _host(item, constraint.get("schemes", ("http", "https")))
+                if "schemes" in constraint or arg in {"url", "urls"} or "://" in item:
+                    host = _url_host(item, constraint.get("schemes", _HTTP_SCHEMES))
+                elif "@" in item:
+                    host = _email_host(item)
+                else:
+                    host = _hostname(item)
                 if host is None or not _host_allowed(host, constraint["allow_hosts"]):
                     return violation(call, arg, "allow_hosts")
         for key in ("within", "outside"):

@@ -295,3 +295,25 @@ def test_wildcard_redaction_normalizes_once_for_all_matches(monkeypatch):
 def test_allow_hosts_validates_each_recipient(recipients, effect):
     rules = {"send_email": {"to": {"type": "list", "allow_hosts": ["example.com"]}}}
     assert check(rules, {"to": recipients}).effect is effect
+
+
+def test_https_only_host_rule_requires_an_absolute_url():
+    rule = {"fetch": {"target": {"allow_hosts": ["example.com"], "schemes": ["https"]}}}
+    wall = Cheoyong([arg_rules(rule)], default=Effect.ALLOW)
+    assert wall.check("fetch", {"target": "https://example.com/path"}).effect is Effect.ALLOW
+    for value in ("//other.invalid/@example.com", "example.com", "mail@example.com"):
+        assert wall.check("fetch", {"target": value}).effect is Effect.DENY
+
+
+def test_float_accepts_json_numbers_except_booleans():
+    rules = {"send_email": {"timeout": {"type": "float"}}}
+    for value in (1, 1.5):
+        assert check(rules, {"timeout": value}).effect is Effect.ALLOW
+    assert check(rules, {"timeout": True}).effect is Effect.DENY
+
+
+def test_enum_requires_nested_exact_types():
+    rules = {"send_email": {"options": {"enum": [{"values": [1]}]}}}
+    assert check(rules, {"options": {"values": [1]}}).effect is Effect.ALLOW
+    for value in (True, 1.0):
+        assert check(rules, {"options": {"values": [value]}}).effect is Effect.DENY

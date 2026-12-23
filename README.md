@@ -125,10 +125,10 @@ sensitive:submit_order
 | Key | Meaning |
 |---|---|
 | `default` | Required. `deny` or `allow` for calls no rule decides. |
-| `tools.<name>.allow` | `true` adds the tool to the allowlist, `false` to the denylist. |
+| `tools.<name>.allow` | `true` allows the exact tool name. `false` denies the name and its normalized aliases. |
 | `tools.<name>.sensitive` | Escalate: the `escalate` callback must return `True` or the call is denied. |
 | `tools.<name>.rate_limit` | `{max, per_seconds, key}`; sliding window, keyed by `context` fields. In process memory, or in a file when loaded with `state_dir` (the hook always does). |
-| `tools.<name>.args.<arg>` | Constraints: `required`, `type` (`str int float bool list dict`, exact type, so `True` is not an `int`), `max_len`, `enum`, `matches` (regex, every string must match, `..` denied), `denies` (regex, any string or key matching denies), `allow_hosts` (exact host, or `.suffix` for subdomains), `schemes` (URL schemes for `allow_hosts`, default `[http, https]`), `within` (list of absolute directories; the value must be an absolute path whose `os.path.realpath` is inside one of them), `outside` (list of paths the resolved argument must stay outside), `on_violation: redact` (for `denies`, replace the match instead of denying). |
+| `tools.<name>.args.<arg>` | Constraints: `required`, `type` (`str int float bool list dict`, exact types, with `float` accepting integer and floating-point JSON numbers and both numeric types excluding booleans), `max_len`, `enum`, `matches` (regex, every string must match, `..` denied), `denies` (regex, any string or key matching denies), `allow_hosts` (exact host, or `.suffix` for subdomains), `schemes` (URL schemes for `allow_hosts`, default `[http, https]`), `within` (list of absolute directories; the value must be an absolute path whose `os.path.realpath` is inside one of them), `outside` (list of paths the resolved argument must stay outside), `on_violation: redact` (for `denies`, replace the match instead of denying). |
 | `tools.<name>.args."*"` | Constraint applied to every argument. An empty `"*": {}` turns off strict arguments for that tool. |
 | `tools."*".args."*"` | Constraint applied to every argument of every tool. |
 
@@ -140,13 +140,13 @@ The loader rejects unknown or duplicate keys and tool or argument names that col
 
 For each `check(tool, args, context)`:
 
-1. The engine validates and bounds arguments before copying. The tool name is NFKC-normalized and case-folded; argument keys likewise (plus Cyrillic `о` → `o`). Two keys that collide after normalization deny. Values must be JSON-shaped (`str int float bool None list dict` with string keys), bounded to 20 levels of nesting, 10,000 strings, 10,000 keys per object, 50,000 nodes, and 4 MiB of UTF-8 text; otherwise deny.
+1. The engine validates and bounds arguments before copying. Allowlist entries match exact tool names. Other tool rules use NFKC and case-folding. Argument keys use the same normalization plus Cyrillic `о` → `o`. Two keys that collide after normalization deny. Values must be JSON-shaped (`str int float bool None list dict` with string keys), bounded to 20 levels of nesting, 10,000 strings, 10,000 keys per object, 50,000 nodes, and 4 MiB of UTF-8 text; otherwise deny.
 2. Policies run in list order. A policy file builds them as: global `"*"` argument rules, allowlist, denylist, per-tool argument rules, rate limits, sensitive-tool escalation.
 3. The first `deny` stops evaluation. An `allow` with rewritten args (redaction) passes the new args to later policies. The final args must pass all argument rules before approval or commitment. Any exception raised by a policy is a deny.
 4. If any policy escalated and nothing denied, the `escalate` callback decides. It must return exactly `True`; anything else, or an exception, is a deny. The default callback denies. The callback runs outside the rate-limit lock. After approval, quota is checked again before commitment.
 5. If no policy decided, `default` applies.
 6. Rate limits record allows and deferred prompts. If the audit append fails after quota is committed, the call returns a denial and the quota stays consumed.
-7. If `audit` is configured, one JSON Lines record is written per check, allowed or not, with `audit.redact` keys and values matched by applicable `denies` rules masked, and validated rewritten inputs logged with `"rewritten": true`. Without `audit.path` records stay in memory (`wall.audit.records`). Relative paths resolve beside the policy file. New log files get mode `0600` on POSIX. Audit files can contain sensitive arguments, so keep them outside project directories.
+7. If `audit` is configured, one JSON Lines record is written per check, allowed or not, with configured `audit.redact` keys masked in arguments and context, and values matched by applicable `denies` rules masked in arguments. Exceptions log their class without the exception message. Records mark rewritten or omitted inputs so replay can skip them. Without `audit.path` records stay in memory (`wall.audit.records`). Relative paths resolve beside the policy file. New log files get mode `0600` on POSIX. Audit files can contain sensitive arguments, so keep them outside project directories.
 
 Execute with `decision.args`, not the original dict, so redactions take effect. `wall.call(tool, args, fn)` does that and raises `ToolCallBlocked` on anything but `allow`.
 
@@ -155,7 +155,8 @@ Argument rules, in more detail:
 - Rules run on the NFKC form, so fullwidth `ＳＥＣＲＥＴ` hits `denies: SECRET`. `denies` also checks the raw form and the resolved path for arguments with a path constraint.
 - `matches`, `enum`, `allow_hosts`, `within` and `outside` deny a value whose raw form differs from its NFKC form, because the tool receives the raw form. Fullwidth `／workspace/x` would otherwise pass `^/workspace/` and be a relative path.
 - A tool that has argument rules accepts only arguments it names, compared by exact raw name. `bcc` on `send_email`, or `TO` / Cyrillic `tо` in place of `to`, deny as unexpected.
-- `allow_hosts` checks each string separately, including every entry in a recipient list. Commas, whitespace, and control characters cause a denial. Email addresses also reject angle brackets, semicolons, double quotes, and backslashes. URLs reject backslashes. Hosts must be plain LDH hostnames after IDNA2008 encoding with nontransitional UTS #46 mapping. IPv6 literals cause a denial.
+- An `allow_hosts` rule with `schemes`, or on an argument named `url` or `urls`, requires an absolute URL in an allowed scheme. Other host rules also accept simple email addresses and bare hostnames. Each list entry is checked separately. Hostnames use IDNA2008 with nontransitional UTS #46 mapping. IPv6 literals cause a denial.
+- `enum` compares exact types, including nested values. An integer choice such as `1` matches only the integer.
 - Explicit `args: {}` permits zero arguments. An omitted `args` map leaves the tool's arguments unrestricted by tool-specific rules. Path rules reject paths over 256 components before or after symlink resolution.
 
 ## Check a policy
@@ -175,8 +176,8 @@ Add a `cases:` list of `{tool, args, expect}` (`allow`, `deny` or `escalate`) to
 ## Adoption
 
 1. **Observe.** Run `cheoyong init --observe --write` on a fresh setup. This installs the [observation policy](examples/claude-code/observe.yaml), which allows tool attempts under Cheoyong while Claude Code still applies its own permissions. If a Cheoyong hook already exists, run `cheoyong init --observe` and replace its hook entry manually. The log at `~/.claude/cheoyong-audit.jsonl` can still contain sensitive arguments. Keep it private.
-2. **Suggest.** Run `cheoyong suggest ~/.claude/cheoyong-audit.jsonl > candidate.yaml`. The draft allows observed tools, infers path roots and URL hosts, generates synthetic test inputs, and preserves the bundled observation redactions and keys masked in the log. With a custom observation policy, pass `--from-policy PATH` to preserve its redaction list. Review the inferred roots, hosts, and argument rules.
-3. **Test.** Run `cheoyong test candidate.yaml`. Then run `cheoyong replay candidate.yaml ~/.claude/cheoyong-audit.jsonl` to see changed decisions grouped by tool and candidate rule. Replay uses recorded timestamps, the current filesystem, and fresh in-memory windows. It skips redacted and rewritten inputs, so omitted calls can change rate-limit results. It compares hook decisions without executing tools or simulating approval.
+2. **Suggest.** Run `cheoyong suggest ~/.claude/cheoyong-audit.jsonl > candidate.yaml`. The draft lists exact observed argument names and infers types, path roots, and URL hosts. It scopes broad path roots to `$cwd`, adds protected-path rules, and requires approval when an input is redacted or lacks a path or host restriction. It generates synthetic cases for expected decisions and unexpected arguments. The draft preserves bundled observation redactions and keys masked in the log. With a custom observation policy, pass `--from-policy PATH` to preserve its redaction list. Review the inferred roots, hosts, and argument rules.
+3. **Test.** Run `cheoyong test candidate.yaml`. Then run `cheoyong replay candidate.yaml ~/.claude/cheoyong-audit.jsonl` to see changed decisions grouped by tool and candidate rule. Replay uses recorded timestamps, the current filesystem, and fresh in-memory windows. It skips redacted context and redacted, rewritten, or omitted inputs, so omitted calls can change rate-limit results. It compares hook decisions without executing tools or simulating approval.
    To test a candidate on live traffic first, point the hook at it with `--shadow`. Decisions are audited, and would-be denials and hook errors print to stderr without blocking the call.
 4. **Enforce.** Update the installed hook's `--policy` to the absolute path of the tested candidate and keep Claude Code's own permissions enabled.
 
@@ -187,6 +188,12 @@ cheoyong replay candidate.yaml audit.jsonl --baseline current.yaml --new-allows
 ```
 
 Omit `--new-allows` to see every decision change. Results cover the recorded calls that replay can evaluate.
+
+Use a trusted audit fixture in a pull request check to catch newly allowed calls. The report gives the first audit line for each tool and rule transition, plus checked and skipped counts. Exit 2 indicates a new allowance, and exit 1 indicates a policy or audit error.
+
+```sh
+cheoyong replay candidate.yaml audit-fixture.jsonl --baseline current.yaml --fail-on-new-allows
+```
 
 ## Integration
 
@@ -224,6 +231,8 @@ The same applies to any loop that yields a tool name and an argument dict (OpenA
 | sensitive tool | exit 0 with `permissionDecision: "ask"`, so Claude Code prompts you |
 | allow that rewrote the input (redaction) | exit 0 with `updatedInput` when `--rewrite-input` is set, otherwise exit 2 |
 | any error: bad JSON, missing policy, exception | exit 2 |
+
+`cheoyong doctor` checks the user settings for a synchronous PreToolUse hook that covers every tool and input, runs with shadow mode off, and blocks on hook failure. It prints the policy default and then runs the policy cases.
 
 The example enables `onFailure: "block"` to deny calls if the hook cannot start, times out, or fails. With `--rewrite-input`, the hook leaves ordinary Claude Code permissions in effect and sends rewritten input with any required `ask` decision. In auto mode, Claude Code may ask the model to resubmit a rewritten call. [Hook reference](https://code.claude.com/docs/en/hooks#pretooluse-decision-control)
 
@@ -300,7 +309,7 @@ Untrusted: the tool name and every argument, including keys, nesting, types, and
 
 In scope, with tests (`tests/test_bypass.py`, `tests/test_normalize.py`, `tests/test_policies.py`):
 
-- Tool-name case and Unicode variants hitting the intended rule.
+- Exact allowlist names and normalized deny rules for case and Unicode variants.
 - Argument-key confusables, case variants, and extra arguments smuggled past per-argument rules.
 - Secrets hidden in nested values, nested keys, top-level keys, or non-JSON containers.
 - Host spoofing in URLs and addresses: userinfo, comma or semicolon recipient lists, backslash parser differentials, subdomains.

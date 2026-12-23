@@ -245,3 +245,85 @@ def test_replay_surfaces_new_allows_against_a_baseline(tmp_path, capsys):
         "checked": 2, "skipped": 0,
         "changes": [{"tool": "Read", "policy": "tool_allowlist", "from": "deny", "to": "allow", "count": 1}],
     }
+
+
+def test_suggest_scopes_paths_and_requires_review_for_redacted_command(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    import yaml
+
+    home = tmp_path / "home"
+    project = home / "project"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    log = tmp_path / "observe.jsonl"
+    rows = [
+        {"tool": "Bash", "effect": "allow", "args": {"command": "<redacted>"}},
+        {"tool": "Read", "effect": "allow", "args": {"file_path": str(project / "main.py")}},
+        {"tool": "Read", "effect": "allow", "args": {"file_path": str(home / ".ssh/config")}},
+    ]
+    log.write_text("\n".join(map(json.dumps, rows)))
+    assert main(["suggest", str(log)]) == 0
+    draft = capsys.readouterr().out
+    rules = yaml.safe_load(draft)["tools"]
+    path_rule = rules["Read"]["args"]["file_path"]
+    assert path_rule["within"] == ["$cwd"]
+    assert "~/.ssh" in path_rule["outside"] and "denies" in path_rule
+    assert rules["Bash"]["args"] == {"command": {"type": "str"}}
+    assert rules["Bash"]["sensitive"] is True
+    policy = tmp_path / "draft.yaml"
+    policy.write_text(draft)
+    assert main(["test", str(policy), "--cwd", str(project)]) == 0
+    args = json.dumps({"command": "echo sample", "dangerouslyDisableSandbox": True})
+    assert main(["check", str(policy), "Bash", args]) == 2
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["effect"] == "deny"
+
+
+def test_doctor_reports_unsafe_hook_configuration(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("cheoyong.__main__.shutil.which", lambda _: "/bin/cheoyong-hook")
+    assert main(["init", "--write"]) == 0
+    settings = tmp_path / ".claude/settings.json"
+    original = settings.read_text()
+    for change, message in [
+        ({"matcher": "Read"}, "matcher must cover"),
+        ({"if": "Read"}, "matcher must cover"),
+        ({"async": True}, "synchronously"),
+        ({"onFailure": None}, "onFailure"),
+        ({"flags": " --shadow"}, "shadow mode"),
+    ]:
+        config = json.loads(original)
+        group = config["hooks"]["PreToolUse"][0]
+        hook = group["hooks"][0]
+        if "matcher" in change:
+            group.update(change)
+        elif "flags" in change:
+            hook["command"] += change["flags"]
+        else:
+            hook.update(change)
+        settings.write_text(json.dumps(config))
+        assert main(["doctor"]) == 1
+        out = capsys.readouterr()
+        assert message in out.err
+        assert "cases passed" not in out.out
+
+
+def test_replay_ci_gate_reports_first_line_and_skips_omitted_input(tmp_path, capsys):
+    candidate = tmp_path / "candidate.yaml"
+    candidate.write_text("version: 1\ndefault: deny\ntools: {Read: {allow: true}}\n")
+    baseline = tmp_path / "baseline.yaml"
+    baseline.write_text("version: 1\ndefault: deny\n")
+    log = tmp_path / "audit.jsonl"
+    record = {"ts": "2026-01-01T12:00:00Z", "context": {}, "effect": "deny",
+              "tool": "Read", "args": {}}
+    log.write_text("\n".join(map(json.dumps, [record | {"args_omitted": True}, record, record])))
+    flags = [str(log), "--baseline", str(baseline), "--fail-on-new-allows"]
+    assert main(["replay", str(candidate), *flags]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert (result["checked"], result["skipped"]) == (2, 1)
+    assert result["changes"] == [{
+        "tool": "Read", "policy": "tool_allowlist", "from": "deny", "to": "allow",
+        "count": 2, "first_audit_line": 2,
+    }]
+    assert main(["replay", str(baseline), *flags]) == 0

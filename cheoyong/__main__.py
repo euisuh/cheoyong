@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from datetime import datetime
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -18,9 +19,10 @@ import yaml
 
 from . import __version__
 from .engine import Cheoyong
+from .hook import hook_parser
 from .loader import _load, _validate_audit, load_cases, load_policy_file
-from .policies import _host
-from .types import Effect, PolicyError, normalize_arg_key, normalize_name
+from .policies import _contains, _resolved_path, _root, _url_host
+from .types import Effect, PolicyError, match_arg_key, normalize_name
 
 
 def _expand_cwd(value: Any, cwd: Path) -> Any:
@@ -155,22 +157,39 @@ def _doctor(cwd: Path) -> int:
     settings = Path.home() / ".claude" / "settings.json"
     try:
         config = json.loads(settings.read_text(encoding="utf-8"))
+        if config.get("disableAllHooks"):
+            raise ValueError("hooks are disabled")
         commands = []
         for group in config.get("hooks", {}).get("PreToolUse", []):
             for hook in group.get("hooks", []):
                 if hook.get("type") == "command":
                     words = shlex.split(hook["command"])
                     if words and Path(words[0]).name == "cheoyong-hook":
-                        commands.append(words)
+                        commands.append((group, hook, words))
         if len(commands) != 1:
             raise ValueError("expected one cheoyong-hook command in PreToolUse")
-        executable, *flags = commands[0]
+        group, hook, words = commands[0]
+        if group.get("matcher") not in (None, "", "*") or hook.get("if"):
+            raise ValueError("PreToolUse matcher must cover every tool and input")
+        if hook.get("async") or hook.get("asyncRewake"):
+            raise ValueError("PreToolUse hook must run synchronously")
+        if hook.get("onFailure") != "block":
+            raise ValueError('PreToolUse hook requires onFailure: "block"')
+        executable, *flags = words
         if shutil.which(executable) is None:
             raise ValueError(f"hook executable unavailable: {executable}")
-        resolved = Path(flags[flags.index("--policy") + 1])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+        try:
+            options = hook_parser().parse_args(flags)
+        except SystemExit as exc:
+            raise ValueError("invalid cheoyong-hook command options") from exc
+        if options.shadow:
+            raise ValueError("PreToolUse is in shadow mode")
+        resolved = Path(options.policy)
+        _, default, _ = load_policy_file(resolved, audit_enabled=False)
+    except (OSError, ValueError, PolicyError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         print(f"Cannot check {settings}: {exc}", file=sys.stderr)
         return 1
+    print(f"PreToolUse hook covers all tools, runs synchronously, and blocks on failure (policy default: {default.value})")
     return _run_cases(resolved, cwd)
 
 
@@ -214,7 +233,7 @@ def _masked_keys(value: Any) -> Iterator[str]:
     if isinstance(value, dict):
         for key, item in value.items():
             if item == "<redacted>":
-                yield normalize_arg_key(key)
+                yield match_arg_key(key)
             else:
                 yield from _masked_keys(item)
     elif isinstance(value, list):
@@ -227,9 +246,10 @@ def _suggest(path: Path, source: Path | None) -> int:
     seen: dict[str, list[dict]] = {}
     try:
         redact = {
-            normalize_arg_key(key)
+            match_arg_key(key)
             for key in _validate_audit(_load(source or _template("observe")).get("audit", {})).get("redact", [])
         }
+        bundled = _load(_template("policy"))["tools"]
         with path.open(encoding="utf-8") as file:
             for number, line in enumerate(file, 1):
                 try:
@@ -241,43 +261,81 @@ def _suggest(path: Path, source: Path | None) -> int:
                     print(f"{path}:{number}: invalid audit record", file=sys.stderr)
                     return 1
                 redact.update(_masked_keys(args))
-                if effect == "allow" and tool:
+                if effect == "allow" and tool and not record.get("args_omitted"):
                     seen.setdefault(tool, []).append(args)
     except (OSError, ValueError, PolicyError, RecursionError) as exc:
         print(exc, file=sys.stderr)
         return 1
     tools: dict[str, dict] = {}
     cases: list[dict] = []
+    names = {normalize_name(tool) for tool in seen}
+    if "*" in names or len(names) != len(seen):
+        print("Cannot draft a policy from ambiguous tool names", file=sys.stderr)
+        return 1
+    read_path = bundled["Read"]["args"]["file_path"]
+    home = _root(str(Path.home()), {})
+    examples: dict[type, Any] = {str: "example", bool: False, int: 0, float: 0.5, list: [], dict: {}}
     for tool, calls in sorted(seen.items()):
         rules: dict[str, dict] = {}
-        fixture: dict[str, str] = {}
-        for key in sorted({k for call in calls for k in call}):
-            if normalize_arg_key(key) in redact:
-                continue
+        fixture: dict[str, Any] = {}
+        keys = sorted({key for call in calls for key in call})
+        key_names = {match_arg_key(key) for key in keys}
+        if "*" in key_names or len(key_names) != len(keys):
+            print(f"Cannot draft a policy for {tool!r} from ambiguous argument names", file=sys.stderr)
+            return 1
+        approval = not keys
+        for key in keys:
             values = [call[key] for call in calls if key in call]
-            # Redacted values carry no information; leave that key unconstrained.
-            if not all(isinstance(v, str) and "<redacted>" not in v and "[REDACTED]" not in v for v in values):
-                continue
-            if all(os.path.isabs(v) for v in values):
-                try:
-                    root = os.path.commonpath([os.path.dirname(v) for v in values])
-                except ValueError:
-                    continue
-                if (
-                    os.path.dirname(root) != root
-                    and "\x00" not in root
-                    and root == unicodedata.normalize("NFKC", root)
-                ):
-                    rules[key] = {"type": "str", "within": [root]}
-                    fixture[key] = root
-            elif all(v.startswith(("http://", "https://")) for v in values):
-                hosts = sorted({_host(v) or "" for v in values})
-                if all(hosts):
-                    rules[key] = {"type": "str", "allow_hosts": hosts}
-                    fixture[key] = f"https://{hosts[0]}/"
-        tools[tool] = {"allow": True, **({"args": {**rules, "*": {}}} if rules else {})}
-        cases.append({"tool": tool, "args": fixture, "expect": "allow"})
-    names = {normalize_name(tool) for tool in tools}
+            types = {type(value) for value in values}
+            rule: dict[str, Any] = {}
+            if len(types) == 1 and (kind := next(iter(types))) in examples:
+                rule["type"] = kind.__name__
+                fixture[key] = examples[kind]
+            masked = match_arg_key(key) in redact or any(
+                isinstance(v, str) and any(marker in v for marker in ("<redacted>", "[REDACTED]"))
+                for v in values
+            )
+            # Resolve directories before testing whether their common root is too broad.
+            paths = [
+                _resolved_path(os.path.dirname(os.path.expanduser(v)))
+                for v in values if isinstance(v, str)
+            ] if not masked else []
+            known = bundled.get(tool, {}).get("args", {}).get(key, {})
+            path_key = "within" in known or match_arg_key(key) in {"file_path", "path"}
+            if path_key or (len(paths) == len(values) and all(paths)):
+                root = "$cwd"
+                if paths and all(paths):
+                    try:
+                        candidate = os.path.commonpath([path for path in paths if path is not None])
+                    except ValueError:
+                        candidate = ""
+                    if (
+                        candidate and home is not None and not _contains(candidate, home)
+                        and os.path.dirname(candidate) != candidate
+                        and candidate == unicodedata.normalize("NFKC", candidate)
+                        and not re.search(read_path["denies"], candidate)
+                    ):
+                        root = candidate
+                outside = list(dict.fromkeys([*read_path["outside"], *known.get("outside", [])]))
+                rule.update(type="str", within=[root], outside=outside, denies=read_path["denies"])
+                fixture[key] = root
+            elif not masked and types == {str} and all(hosts := [_url_host(v) for v in values]):
+                allowed_hosts = sorted({host for host in hosts if host is not None})
+                rule.update(allow_hosts=allowed_hosts, schemes=["http", "https"])
+                fixture[key] = f"https://{allowed_hosts[0]}/"
+            else:
+                approval = True
+            if masked:
+                approval = True
+            rules[key] = rule
+        tools[tool] = {"allow": True, "args": rules}
+        if approval:
+            tools[tool]["sensitive"] = True
+        cases.append({"tool": tool, "args": fixture, "expect": "escalate" if approval else "allow"})
+        unknown = "unexpected_argument"
+        while match_arg_key(unknown) in key_names:
+            unknown += "_"
+        cases.append({"tool": tool, "args": fixture | {unknown: True}, "expect": "deny"})
     unseen = "unseen_tool"
     while unseen in names:
         unseen += "_"
@@ -290,9 +348,12 @@ def _suggest(path: Path, source: Path | None) -> int:
     return 0
 
 
-def _replay(policy: Path, audit: Path, baseline: Path | None, new_allows: bool) -> int:
+def _replay(
+    policy: Path, audit: Path, baseline: Path | None, new_allows: bool, fail_on_new_allows: bool
+) -> int:
     now = float("-inf")
     changes: Counter[tuple[str, str, str, str]] = Counter()
+    examples: dict[tuple[str, str, str, str], int] = {}
     checked = skipped = 0
     number = 0
     try:
@@ -307,7 +368,9 @@ def _replay(policy: Path, audit: Path, baseline: Path | None, new_allows: bool) 
                 record = json.loads(line)
                 tool, args, context = record["tool"], record["args"], record["context"]
                 original = Effect(record["effect"]).value
-                if tool is None or record.get("rewritten") or record.get("args_redacted") or any(
+                if tool is None or any(record.get(flag) for flag in (
+                    "rewritten", "args_redacted", "args_omitted", "context_redacted"
+                )) or record.get("policy") == "normalization" or any(
                     marker in json.dumps(args) for marker in ("<redacted>", "[REDACTED]")
                 ):
                     skipped += 1
@@ -323,7 +386,10 @@ def _replay(policy: Path, audit: Path, baseline: Path | None, new_allows: bool) 
                 result = wall.check(tool, args, context, defer_escalation=True)
                 checked += 1
                 if result.effect.value != original and (not new_allows or result.effect is Effect.ALLOW):
-                    changes[tool, result.policy, original, result.effect.value] += 1
+                    change = (tool, result.policy, original, result.effect.value)
+                    changes[change] += 1
+                    if fail_on_new_allows:
+                        examples.setdefault(change, number)
     except (OSError, PolicyError, RecursionError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         print(f"Cannot replay {policy} against {audit} (audit line {number})", file=sys.stderr)
         return 1
@@ -331,11 +397,14 @@ def _replay(policy: Path, audit: Path, baseline: Path | None, new_allows: bool) 
         "checked": checked,
         "skipped": skipped,
         "changes": [
-            {"tool": tool, "policy": rule, "from": before, "to": after, "count": count}
+            {
+                "tool": tool, "policy": rule, "from": before, "to": after, "count": count,
+                **({"first_audit_line": examples[tool, rule, before, after]} if fail_on_new_allows else {}),
+            }
             for (tool, rule, before, after), count in sorted(changes.items())
         ],
     }, indent=2))
-    return 0
+    return 2 if fail_on_new_allows and changes else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -365,13 +434,22 @@ def main(argv: list[str] | None = None) -> int:
     replay.add_argument("audit", type=Path, metavar="AUDIT")
     replay.add_argument("--baseline", type=Path, help="compare against this policy instead of logged decisions")
     replay.add_argument("--new-allows", action="store_true", help="show only calls that become allowed")
+    replay.add_argument(
+        "--fail-on-new-allows", action="store_true",
+        help="require --baseline, report audit line numbers, and exit 2 on newly allowed calls",
+    )
     args = parser.parse_args(argv)
     if args.command == "init":
         return _init(write=args.write, observe=args.observe)
     if args.command == "doctor":
         return _doctor(args.cwd)
     if args.command == "replay":
-        return _replay(args.path, args.audit, args.baseline, args.new_allows)
+        if args.fail_on_new_allows and args.baseline is None:
+            replay.error("--fail-on-new-allows requires --baseline")
+        return _replay(
+            args.path, args.audit, args.baseline, args.new_allows or args.fail_on_new_allows,
+            args.fail_on_new_allows,
+        )
     if args.command == "audit":
         return _audit(args.path)
     if args.command == "suggest":

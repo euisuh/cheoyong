@@ -4,7 +4,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from .types import normalize_arg_key
+from .types import match_arg_key
 
 
 class AuditLog:
@@ -16,7 +16,7 @@ class AuditLog:
         redact: Iterable[str] = (),
     ) -> None:
         self.records: list[dict[str, Any]] = []
-        self._redact = {normalize_arg_key(key) for key in redact}
+        self._redact = {match_arg_key(key) for key in redact}
         self._path = Path(path).absolute() if path is not None else None
         if self._path is not None:
             os.close(self._open(self._path))
@@ -33,7 +33,7 @@ class AuditLog:
                 key: (
                     "<redacted>"
                     if isinstance(key, str)
-                    and normalize_arg_key(key) in self._redact
+                    and match_arg_key(key) in self._redact
                     else self._redacted(item)
                 )
                 for key, item in value.items()
@@ -49,6 +49,11 @@ class AuditLog:
     def write(self, record: dict[str, Any]) -> None:
         prepared = dict(record)
         prepared["args"] = self._redacted(prepared["args"])
+        if "context" in prepared:
+            context = self._redacted(prepared["context"])
+            if context != prepared["context"]:
+                prepared["context_redacted"] = True
+            prepared["context"] = context
         line = json.dumps(prepared, default=repr)
         if self._path is None:
             self.records.append(json.loads(line))
