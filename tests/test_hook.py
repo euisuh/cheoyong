@@ -17,7 +17,7 @@ def run(monkeypatch, capsys, stdin: str, policy: str = POLICY):
 
 
 def event(tool, **tool_input):
-    return json.dumps({"tool_name": tool, "tool_input": tool_input, "session_id": "s"})
+    return json.dumps({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input, "session_id": "s"})
 
 
 def test_allowed_call_exits_zero_silently(monkeypatch, capsys) -> None:
@@ -238,3 +238,177 @@ def test_policy_error_names_invalid_key(monkeypatch, capsys, tmp_path, flags, st
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "policy error: tools.Bash.bogus: unknown key" in captured.err
+
+
+@pytest.mark.parametrize(("payload", "message"), [
+    ('{"tool_input": {}}', "KeyError: 'tool_name'"),
+    ('{"tool_name": "Read"}', "KeyError: 'tool_input'"),
+    ('{"private": "fixture-private",', "JSONDecodeError: malformed JSON"),
+    ('["fixture-private"]', "TypeError: expected an event object"),
+    ('"fixture-private"', "ValueError: hook event exceeds 8 MiB"),
+])
+def test_hook_reports_sanitized_event_errors(payload, message, monkeypatch, capsys):
+    if "exceeds" in message:
+        monkeypatch.setattr("cheoyong.hook.MAX_EVENT_BYTES", 4)
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+    assert main(["--policy", POLICY]) == 2
+    output = capsys.readouterr()
+    assert message in output.err
+    assert "fixture-private" not in output.err
+
+
+TAINT_POLICY = """\
+version: 1
+default: allow
+taint:
+  sources: [WebFetch]
+tools:
+  Bash:
+    when_tainted: deny
+  Write:
+    when_tainted: ask
+"""
+
+
+def test_taint_blocks_outbound_tools_after_untrusted_read(monkeypatch, capsys, tmp_path) -> None:
+    policy = tmp_path / "p.yaml"
+    policy.write_text(TAINT_POLICY)
+
+    def go(phase: str, stdin: str):
+        payload = json.loads(stdin)
+        payload["hook_event_name"] = {"pre": "PreToolUse", "post": "PostToolUse"}[phase]
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+        code = main(["--policy", str(policy), "--state-dir", str(tmp_path / "st"), "--phase", phase])
+        out = capsys.readouterr()
+        return code, out.out, out.err
+
+    assert go("pre", event("Bash", command="ls"))[0] == 0
+    assert go("post", event("Read", file_path="/x"))[0] == 0  # not a source
+    assert go("pre", event("Bash", command="ls"))[0] == 0
+    assert go("post", event("WebFetch", url="https://example.com"))[0] == 0
+    code, _, err = go("pre", event("Bash", command="ls"))
+    assert code == 2 and "when_tainted:bash" in err
+    code, out, _ = go("pre", event("Write", file_path="/x", content=""))
+    assert code == 0 and '"permissionDecision": "ask"' in out
+    assert go("pre", event("Read", file_path="/x"))[0] == 0
+    other = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}, "session_id": "other"})
+    assert go("pre", other)[0] == 0  # taint is per session
+
+
+@pytest.mark.parametrize("escalated", [False, True])
+def test_taint_persistence_failure_audits_denial(monkeypatch, tmp_path, escalated):
+    policy = tmp_path / "p.yaml"
+    policy.write_text(TAINT_POLICY + ("  WebFetch: {sensitive: true}\n" if escalated else ""))
+    log = tmp_path / "audit.jsonl"
+
+    def fail_mark(self, session):
+        raise OSError("fixture-private")
+
+    monkeypatch.setattr("cheoyong.hook.TaintStore.mark", fail_mark)
+    monkeypatch.setattr("sys.stdin", io.StringIO(event("WebFetch", url="https://example.com")))
+    assert main(["--policy", str(policy), "--state-dir", str(tmp_path), "--audit", str(log)]) == 2
+    record, = map(json.loads, log.read_text().splitlines())
+    assert record["effect"] == "deny"
+    assert record["error"] == "OSError"
+    assert record["escalated"] is escalated
+    assert "fixture-private" not in log.read_text()
+
+
+def test_when_tainted_requires_sources(tmp_path) -> None:
+    from cheoyong.loader import load_policy_file
+    from cheoyong.types import PolicyError
+
+    policy = tmp_path / "p.yaml"
+    policy.write_text("version: 1\ndefault: allow\ntools:\n  Bash:\n    when_tainted: deny\n")
+    with pytest.raises(PolicyError, match="taint.sources"):
+        load_policy_file(policy)
+
+
+@pytest.mark.parametrize("phase", [None, "Other", "PreToolUse"])
+def test_post_flag_cannot_disable_pre_enforcement(monkeypatch, capsys, phase):
+    payload = json.loads(event("Bash", command="git status"))
+    payload["hook_event_name"] = phase
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    assert main(["--policy", POLICY, "--phase", "post"]) == 2
+    assert "hook event phase" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("session", [None, "", "  ", 42])
+def test_hook_requires_valid_session_with_taint(monkeypatch, capsys, tmp_path, session):
+    policy = tmp_path / "p.yaml"
+    policy.write_text(TAINT_POLICY)
+    payload = json.loads(event("Bash", command="git status"))
+    if session is None:
+        del payload["session_id"]
+    else:
+        payload["session_id"] = session
+    assert run(monkeypatch, capsys, json.dumps(payload), str(policy))[0] == 2
+
+
+def test_source_taints_before_oversized_post_event(monkeypatch, capsys, tmp_path):
+    policy = tmp_path / "p.yaml"
+    policy.write_text(TAINT_POLICY)
+    flags = ["--policy", str(policy), "--state-dir", str(tmp_path)]
+    monkeypatch.setattr("cheoyong.hook.MAX_EVENT_BYTES", 512)
+    source = event("WebFetch", url="https://example.org")
+    monkeypatch.setattr("sys.stdin", io.StringIO(source))
+    assert main(flags) == 0
+    post = json.loads(source) | {"hook_event_name": "PostToolUse", "tool_response": "x" * 512}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(post)))
+    assert main(flags) == 2
+    assert "exceeds" in capsys.readouterr().err
+    monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="git status")))
+    assert main(flags) == 2
+    assert "when_tainted:bash" in capsys.readouterr().err
+
+
+@pytest.fixture
+def subagent_hook_context():
+    # Claude Code shares the session ID and identifies the subagent separately.
+    return {
+        "session_id": "s",
+        "agent_id": "a1b2c3",
+        "agent_type": "Explore",
+        "transcript_path": "/home/fixture/.claude/projects/fixture/s.jsonl",
+    }
+
+
+@pytest.mark.parametrize("source_is_child", [False, True])
+def test_mcp_source_shares_taint_between_parent_and_subagent(
+    monkeypatch, capsys, tmp_path, subagent_hook_context, source_is_child,
+):
+    policy = tmp_path / "p.yaml"
+    policy.write_text(
+        "version: 1\ndefault: allow\ntaint: {sources: ['mcp__docs__*']}\n"
+        "tools: {'mcp__files__*': {when_tainted: deny}}\n"
+    )
+    flags = ["--policy", str(policy), "--state-dir", str(tmp_path)]
+    source = json.loads(event("mcp__docs__read"))
+    outbound = json.loads(event("mcp__files__write"))
+    (source if source_is_child else outbound).update(subagent_hook_context)
+
+    def go(payload):
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+        return main(flags)
+
+    assert go(outbound) == 0
+    assert go(source) == 0
+    assert go(outbound) == 2
+    assert "when_tainted:mcp__files__*" in capsys.readouterr().err
+
+
+def test_hook_rejects_malformed_persisted_taint(monkeypatch, capsys, tmp_path):
+    policy = tmp_path / "p.yaml"
+    policy.write_text(TAINT_POLICY)
+    (tmp_path / "taint.json").write_text(json.dumps({"s": "true"}))
+    monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="git status")))
+    assert main(["--policy", str(policy), "--state-dir", str(tmp_path)]) == 2
+    assert "malformed taint state" in capsys.readouterr().err
+
+
+def test_example_web_search_taints_before_next_call(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("CHEOYONG_STATE_DIR", str(tmp_path))
+    assert run(monkeypatch, capsys, event("WebSearch", query="Python documentation")) == (0, "", "")
+    code, out, _ = run(monkeypatch, capsys, event("WebFetch", url="https://docs.python.org/"))
+    assert code == 0
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"

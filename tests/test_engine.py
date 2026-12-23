@@ -102,3 +102,12 @@ def test_late_policy_exceptions_deny(phase):
     wall = Cheoyong(rules, default=Effect.ALLOW, audit=audit, escalate=lambda *_: True)
     assert wall.check("Write", args).policy == "policy_error"
     assert audit.records[0]["effect"] == "deny"
+
+
+def test_allowlist_rejects_aliases_before_sensitive_approval() -> None:
+    from cheoyong.policies import sensitive
+
+    wall = Cheoyong([tool_allowlist(["Read"]), sensitive(["Read"])], default=Effect.DENY)
+    assert wall.check("Read", {}, defer_escalation=True).effect is Effect.ESCALATE
+    for alias in ("read", "Ｒｅａｄ"):
+        assert wall.check(alias, {}, defer_escalation=True).effect is Effect.DENY

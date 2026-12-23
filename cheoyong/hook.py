@@ -14,14 +14,15 @@ from pathlib import Path
 import sys
 
 from .engine import Cheoyong
-from .loader import load_policy_file
+from .loader import _load_policy
+from .policies import TaintStore, is_taint_source
 from .types import Effect, PolicyError
 
 
 MAX_EVENT_BYTES = 8 * 1024 * 1024
 
 
-def main(argv: list[str] | None = None) -> int:
+def hook_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cheoyong-hook")
     parser.add_argument("--policy", required=True, help="YAML or JSON policy file")
     parser.add_argument(
@@ -32,6 +33,11 @@ def main(argv: list[str] | None = None) -> int:
         help="where rate-limit windows persist between hook calls "
         "(default: $CHEOYONG_STATE_DIR or $XDG_STATE_HOME/cheoyong)",
     )
+    parser.add_argument(
+        "--phase",
+        choices=("pre", "post"),
+        help="assert the event phase (normally derived from hook_event_name)",
+    )
     parser.add_argument("--audit", type=Path, help="fallback JSONL path when the policy has no audit.path")
     parser.add_argument("--rewrite-input", action="store_true", help="return rewritten inputs to Claude Code")
     parser.add_argument(
@@ -39,7 +45,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="log decisions and report would-be denials on stderr, but never block or ask",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = hook_parser().parse_args(argv)
     error_status = 0 if args.shadow else 2
     error_prefix = "cheoyong (shadow): hook error" if args.shadow else "cheoyong: hook error, blocking"
 
@@ -49,12 +59,38 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(payload, str):
             payload = payload.encode("utf-8")
         if len(payload) > MAX_EVENT_BYTES:
-            raise ValueError("hook event exceeds 8 MiB")
+            print(f"{error_prefix}: ValueError: hook event exceeds 8 MiB", file=sys.stderr)
+            return error_status
         event = json.loads(payload)
+        if not isinstance(event, dict):
+            print(f"{error_prefix}: TypeError: expected an event object", file=sys.stderr)
+            return error_status
+        for field in ("tool_name", "tool_input"):
+            if field not in event:
+                print(f"{error_prefix}: KeyError: {field!r}", file=sys.stderr)
+                return error_status
+        phase = event.get("hook_event_name")
+        if phase not in ("PreToolUse", "PostToolUse") or (
+            args.phase is not None and phase != {"pre": "PreToolUse", "post": "PostToolUse"}[args.phase]
+        ):
+            print(f"{error_prefix}: missing, unsupported, or mismatched hook event phase", file=sys.stderr)
+            return error_status
+        post = phase == "PostToolUse"
+        session = event.get("session_id")
+        session_key = session if isinstance(session, str) else ""
+        taint = TaintStore(args.state_dir)
         try:
-            policies, default, audit = load_policy_file(
-                args.policy, state_dir=args.state_dir, audit_fallback=args.audit
+            policies, default, audit, sources = _load_policy(
+                args.policy, state_dir=args.state_dir, audit_fallback=args.audit, audit_enabled=not post
             )
+            if sources and not session_key.strip():
+                raise ValueError("taint requires a non-empty session_id")
+            source = bool(sources) and is_taint_source(event["tool_name"], sources)
+            if post:
+                if source:
+                    taint.mark(session_key)
+                return 0
+            tainted = bool(sources) and taint.is_tainted(session_key)
         except (PolicyError, ValueError, OSError) as exc:
             print(f"{error_prefix}: policy error: {exc}", file=sys.stderr)
             return error_status
@@ -63,12 +99,20 @@ def main(argv: list[str] | None = None) -> int:
         decision = wall.check(
             event["tool_name"],
             tool_input,
-            {"session_id": event.get("session_id"), "cwd": event.get("cwd")},
+            {"session_id": session, "cwd": event.get("cwd"), "tainted": tainted},
             allow_rewrite=args.rewrite_input,
             defer_escalation=True,
+            # Reserve taint before allowing or asking, even if PostToolUse never runs.
+            before_commit=(lambda: taint.mark(session_key)) if source and not args.shadow else None,
         )
-    except Exception:
-        print(f"{error_prefix}: invalid event or configuration", file=sys.stderr)
+        if source and args.shadow:
+            taint.mark(session_key)
+    except json.JSONDecodeError as exc:
+        print(f"{error_prefix}: JSONDecodeError: malformed JSON at line {exc.lineno}, column {exc.colno}",
+              file=sys.stderr)
+        return error_status
+    except Exception as exc:
+        print(f"{error_prefix}: {type(exc).__name__}: could not process hook event", file=sys.stderr)
         return error_status
     if args.shadow:
         if decision.effect is not Effect.ALLOW:

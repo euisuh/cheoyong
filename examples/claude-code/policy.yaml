@@ -3,6 +3,8 @@
 # Unlisted tools (including every mcp__* tool) are denied by `default: deny`.
 version: 1
 default: deny
+taint:
+  sources: [WebFetch, WebSearch]
 audit:
   redact: [content, old_string, new_string, command, prompt, pattern]
 tools:
@@ -30,9 +32,10 @@ tools:
       glob: {type: str, denies: '^([/\\~]|[A-Za-z]:)|\.\.'}
       "*": {}
   TodoWrite: {allow: true}
-  WebSearch: {allow: true}
+  WebSearch: {allow: true, when_tainted: ask}
   Write:
     allow: true
+    when_tainted: ask
     args:
       file_path: &project_write
         type: str
@@ -42,17 +45,20 @@ tools:
       "*": {}
   Edit:
     allow: true
+    when_tainted: ask
     args:
       file_path: *project_write
       "*": {}
   WebFetch:
     allow: true
+    when_tainted: ask
     args:
       # Edit this list to match the hosts your project needs.
       url: {type: str, required: true, allow_hosts: [docs.python.org, github.com, .github.com]}
       "*": {}
   Bash:
     allow: true
+    when_tainted: ask
     # Bash patterns are a speed bump. Enforce filesystem access with a sandbox.
     # Strict argument list: any other field (for example a sandbox override)
     # is denied as an unexpected argument.
@@ -60,7 +66,7 @@ tools:
       command:
         type: str
         required: true
-        denies: '\brm\s+-\w*[rf]\w*[rf]|\bgit\s+push\b.*(--force|\s-f\b)|\|\s*(ba|z)?sh\b|\bsudo\b'
+        denies: '\brm\s+-\w*[rf]\w*[rf]|\bgit\s+push\b.*(--force|\s-f\b)|\|\s*(ba|z)?sh\b|\bsudo\b|\.claude/settings'
       description: {type: str}
       timeout: {type: int}
       run_in_background: {type: bool}
@@ -73,6 +79,7 @@ tools:
 cases:
   - {tool: Bash, args: {command: git status}, expect: allow}
   - {tool: Bash, args: {command: rm -rf /}, expect: deny}
+  - {tool: Bash, args: {command: "touch .claude/settings.local.json"}, expect: deny}
   - {tool: Grep, args: {pattern: ".", path: ~/.ssh}, expect: deny}
   - {tool: Read, args: {file_path: ~/.ssh/id_rsa}, expect: deny}
   - {tool: mcp__x__y, args: {}, expect: deny}
@@ -88,3 +95,7 @@ cases:
   - {tool: Grep, args: {pattern: foo, glob: ~/outside/*.py}, expect: deny}
   - {tool: Grep, args: {pattern: foo, glob: ../outside/*.py}, expect: deny}
   - {tool: WebFetch, args: {url: "https://example.org/"}, expect: deny}
+  - {tool: Bash, args: {command: git status}, context: {tainted: true, session_id: example}, expect: escalate}
+  - {tool: Write, args: {file_path: $cwd/Makefile}, context: {tainted: true, session_id: x}, expect: escalate}
+  - {tool: Edit, args: {file_path: $cwd/package.json}, context: {tainted: true, session_id: x}, expect: escalate}
+  - {tool: WebFetch, args: {url: "https://github.com/"}, context: {tainted: true, session_id: x}, expect: escalate}

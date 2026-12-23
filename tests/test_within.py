@@ -126,3 +126,22 @@ def test_approval_revalidates_coverage_of_resolved_path(root):
     result = wall.check("write", {"path": str(link / "notes")})
     assert result.effect is Effect.DENY
     assert "within" in result.reason
+
+
+def test_global_denies_checks_resolved_path_from_tool_rule(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    restricted = project / "restricted.txt"
+    restricted.touch()
+    alias = project / "notes.txt"
+    alias.symlink_to(restricted)
+    policy = tmp_path / "p.yaml"
+    policy.write_text(
+        "version: 1\ndefault: allow\n"
+        "tools:\n  '*': {args: {'*': {denies: restricted}}}\n"
+        "  Read: {args: {path: {within: [$cwd]}}}\n"
+    )
+    wall = Cheoyong.from_file(str(policy))
+    context = {"cwd": str(project)}
+    assert wall.check("Read", {"path": str(alias)}, context).effect is Effect.DENY
+    assert wall.check("Read", {"path": str(project / "public.txt")}, context).effect is Effect.ALLOW

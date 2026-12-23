@@ -94,11 +94,12 @@ class Cheoyong:
         *,
         allow_rewrite: bool = True,
         defer_escalation: bool = False,
+        before_commit: Callable[[], None] | None = None,
     ) -> Decision:
         try:
-            return self._check(tool, args, context, allow_rewrite, defer_escalation)
+            return self._check(tool, args, context, allow_rewrite, defer_escalation, before_commit)
         except (OSError, ValueError) as exc:
-            return Decision(Effect.DENY, f"audit_error: {exc!r}", "audit_error", args)
+            return Decision(Effect.DENY, f"audit_error: {type(exc).__name__}", "audit_error", args)
 
     def _check(
         self,
@@ -107,6 +108,7 @@ class Cheoyong:
         context: dict[str, Any] | None,
         allow_rewrite: bool,
         defer_escalation: bool,
+        before_commit: Callable[[], None] | None,
     ) -> Decision:
         started = perf_counter()
         incoming_args: dict[str, Any] = {}
@@ -136,6 +138,7 @@ class Cheoyong:
                 decided: Decision | None = None
                 rewrite: Decision | None = None
                 escalation: Decision | None = None
+                taint_ask: Decision | None = None
 
                 for policy in self.policies:
                     try:
@@ -150,14 +153,17 @@ class Cheoyong:
                             decided = result
                             break
                         if result.effect is Effect.ESCALATE:
-                            escalation = result
-                            escalated = True
+                            if result.policy.startswith("when_tainted:"):
+                                taint_ask = result
+                            else:
+                                escalation = result
+                                escalated = True
                         elif result.rewrite_only:
                             rewrite = result
                         else:
                             decided = result
                     except Exception as exc:
-                        error = repr(exc)
+                        error = type(exc).__name__
                         decided = Decision(
                             Effect.DENY,
                             f"policy_error: {error}",
@@ -177,7 +183,7 @@ class Cheoyong:
                                 decision = failure
                                 return decision
                     except Exception as exc:
-                        error = repr(exc)
+                        error = type(exc).__name__
                         decision = Decision(Effect.DENY, f"policy_error: {error}", "policy_error", call.args)
                         return decision
                     if not allow_rewrite:
@@ -186,6 +192,11 @@ class Cheoyong:
                             rewrite.policy if rewrite else "rewrite", call.args,
                         )
                         return decision
+                if taint_ask is not None and (
+                    escalation is not None or decided is not None or self.default is Effect.ALLOW
+                ):
+                    escalation = taint_ask
+                    escalated = True
                 if escalation is not None:
                     escalation = replace(escalation, args=call.args)
                     decision = escalation
@@ -199,7 +210,7 @@ class Cheoyong:
                                 reason=f"escalation {'approved' if approved else 'denied'}: {escalation.reason}",
                             )
                         except Exception as exc:
-                            error = repr(exc)
+                            error = type(exc).__name__
                             approved = False
                             decision = replace(
                                 escalation, effect=Effect.DENY, reason=f"escalation_error: {error}"
@@ -217,7 +228,7 @@ class Cheoyong:
                                         decision = failure
                                         return decision
                             except Exception as exc:
-                                error = repr(exc)
+                                error = type(exc).__name__
                                 decision = Decision(Effect.DENY, f"policy_error: {error}", "policy_error", call.args)
                                 return decision
                 if decision is None:
@@ -231,12 +242,14 @@ class Cheoyong:
                     return decision
                 decision = replace(decision, args=call.args)
                 try:
+                    if before_commit is not None:
+                        before_commit()
                     for policy in self.policies:
                         commit = getattr(policy, "commit", None)
                         if commit is not None:
                             commit(call)
                 except Exception as exc:
-                    error = repr(exc)
+                    error = type(exc).__name__
                     decision = Decision(
                         Effect.DENY,
                         f"policy_error: {error}",
@@ -245,7 +258,7 @@ class Cheoyong:
                     )
                 return decision
         except (OSError, ValueError) as exc:
-            error = repr(exc)
+            error = type(exc).__name__
             decision = Decision(Effect.DENY, f"state_error: {error}", "state_error", args)
             return decision
         finally:
@@ -267,6 +280,7 @@ class Cheoyong:
                         "cheoyong_version": __version__,
                         "tool": audit_tool,
                         "args": logged_args,
+                        **({"args_omitted": True} if decision.policy == "normalization" else {}),
                         **({"args_redacted": True} if logged_args != unredacted_args else {}),
                         **({"rewritten": True} if rewritten else {}),
                         "context": copied_context,

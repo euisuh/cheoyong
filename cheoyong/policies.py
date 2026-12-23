@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
+from fnmatch import fnmatchcase
 import json
 import math
 import os
@@ -18,16 +19,20 @@ from .types import Decision, Effect, Policy, ToolCall, match_arg_key, normalize_
 
 
 def tool_allowlist(names: Iterable[str]) -> Policy:
-    allowed = frozenset(normalize_name(name) if name != "*" else name for name in names)
+    allowed = frozenset(names)
+    normalized = frozenset(map(normalize_name, allowed))
 
     def policy(call: ToolCall) -> Decision | None:
-        if "*" in allowed or call.norm_tool in allowed:
+        if "*" in allowed or call.tool in allowed:
             return Decision(
                 Effect.ALLOW,
                 f"tool {call.tool!r} is allowlisted",
                 "tool_allowlist",
                 call.args,
             )
+        if call.norm_tool in normalized:
+            # Reject aliases before a later sensitivity rule can authorize them.
+            return Decision(Effect.DENY, "tool name must match the allowlist exactly", "tool_allowlist", call.args)
         return None
 
     return policy
@@ -50,9 +55,7 @@ def tool_denylist(names: Iterable[str]) -> Policy:
 
 
 def sensitive(tools: Iterable[str]) -> Policy:
-    sensitive_tools = frozenset(
-        normalize_name(tool) if tool != "*" else tool for tool in tools
-    )
+    sensitive_tools = frozenset(map(normalize_name, tools))
 
     def policy(call: ToolCall) -> Decision | None:
         if "*" in sensitive_tools or call.norm_tool in sensitive_tools:
@@ -65,6 +68,67 @@ def sensitive(tools: Iterable[str]) -> Policy:
         return None
 
     return policy
+
+
+def is_taint_source(tool: str, sources: Iterable[str]) -> bool:
+    name = normalize_name(tool)
+    return any(fnmatchcase(name, pattern) for pattern in sources)
+
+
+def when_tainted(tool: str, effect: Effect) -> Policy:
+    """Deny or escalate `tool` once the call context says the session is tainted."""
+    norm_tool = normalize_name(tool)
+
+    def policy(call: ToolCall) -> Decision | None:
+        if fnmatchcase(call.norm_tool, norm_tool) and call.context.get("tainted") is True:
+            return Decision(
+                effect,
+                f"tool {call.tool!r} not allowed after untrusted content was read",
+                f"when_tainted:{norm_tool}",
+                call.args,
+            )
+        return None
+
+    return policy
+
+
+class TaintStore:
+    """Per-session taint flags in `taint.json`, shared across hook processes."""
+
+    def __init__(self, directory: str | Path) -> None:
+        self.path = Path(directory) / "taint.json"
+
+    def _read(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict) or any(type(flag) is not bool for flag in data.values()):
+            raise ValueError(f"{self.path}: malformed taint state")
+        return data
+
+    def is_tainted(self, session: str) -> bool:
+        return self._read().get(session) is True  # reads never see partial writes: writes rename
+
+    def mark(self, session: str) -> None:
+        try:
+            import fcntl
+        except ImportError as exc:
+            raise OSError("session taint requires POSIX flock") from exc
+
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(self.path.with_suffix(".lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = self._read()
+            if data.get(session) is True:
+                return
+            fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".taint-")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    json.dump({**data, session: True}, file)
+                os.replace(tmp, self.path)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
 
 
 def _reject_constant(name: str) -> float:
@@ -251,38 +315,67 @@ def _redact(value: Any, pattern: re.Pattern[str]) -> Any:
     return value
 
 
+def _enum_equal(value: Any, expected: Any) -> bool:
+    if type(value) is not type(expected):
+        return False
+    if isinstance(value, list):
+        return len(value) == len(expected) and all(
+            _enum_equal(item, choice) for item, choice in zip(value, expected)
+        )
+    if isinstance(value, dict):
+        return value.keys() == expected.keys() and all(
+            _enum_equal(item, expected[key]) for key, item in value.items()
+        )
+    return bool(value == expected)
+
+
 # LDH labels only. Anything else (backslash, ';', '@', IPv6 brackets) is a
 # parser-differential risk between urlsplit and the tool's HTTP/SMTP client.
 _HOSTNAME = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*")
 
 
-def _host(value: str, schemes: Sequence[str] = ("http", "https")) -> str | None:
+_HTTP_SCHEMES = ("http", "https")
+MAILBOX_ARGS = frozenset({"to", "cc", "bcc", "recipient", "recipients"})
+_MAILBOX_ATOM = r"[a-zA-Z0-9!#$%&'*+=?^_`{|}~-]+"
+_MAILBOX_LOCAL = re.compile(rf"{_MAILBOX_ATOM}(\.{_MAILBOX_ATOM})*")
+
+
+def _hostname(value: str) -> str | None:
     try:
-        if "://" in value:
-            if "\\" in value:
-                # urlsplit reads http://evil.com\@example.com as example.com;
-                # requests and browsers treat "\" as "/" and go to evil.com.
-                return None
-            url = urlsplit(value)
-            if url.scheme not in schemes:
-                return None
-            host = url.hostname
-        elif value.count("@") == 1:
-            host = value.rsplit("@", 1)[1]
-        else:
-            host = value
-        if not host or any(char.isspace() for char in host):
-            return None
-        host = idna.encode(host, uts46=True, std3_rules=True).decode("ascii")
+        host = idna.encode(value, uts46=True, std3_rules=True).decode("ascii")
         return host if _HOSTNAME.fullmatch(host) else None
     except (UnicodeError, ValueError):
         return None
 
 
+def _url_host(value: str, schemes: Sequence[str] = _HTTP_SCHEMES) -> str | None:
+    if "\\" in value or any(char.isspace() or unicodedata.category(char) == "Cc" for char in value):
+        return None
+    try:
+        url = urlsplit(value)
+        authority_host = url.netloc.rsplit("@", 1)[-1]
+        if (
+            url.scheme in schemes and authority_host and url.netloc.count("@") <= 1
+            and "[" not in authority_host and "]" not in authority_host
+        ):
+            _ = url.port  # Validate a supplied port.
+            return _hostname(url.hostname or "")
+    except ValueError:
+        pass
+    return None
+
+
+def _email_host(value: str) -> str | None:
+    local, _, domain = value.partition("@")
+    if _MAILBOX_LOCAL.fullmatch(local):
+        return _hostname(domain)
+    return None
+
+
 def _host_allowed(host: str, entries: tuple[str, ...]) -> bool:
     for entry in entries:
         suffix = entry.startswith(".")
-        candidate = _host(entry[1:] if suffix else entry)
+        candidate = _hostname(entry[1:] if suffix else entry)
         if candidate and (host.endswith(f".{candidate}") if suffix else host == candidate):
             return True
     return False
@@ -346,7 +439,7 @@ def _outside_root_contains(root: str, path: str) -> bool:
         path = parent
 
 
-def arg_rules(rules: dict) -> Policy:
+def arg_rules(rules: dict, *, path_rules: dict | None = None) -> Policy:
     """Validate normalized args; global rules run before tool-specific rules."""
     prepared: dict[str, dict[str, dict[str, Any]]] = {}
     names: dict[str, set[str]] = {}
@@ -370,6 +463,19 @@ def arg_rules(rules: dict) -> Policy:
                 if key in item:
                     item[key] = tuple(item[key])
             prepared[tool][arg] = item
+
+    path_args = {
+        normalize_name(tool): {
+            match_arg_key(arg) for arg, rule in args.items() if "within" in rule or "outside" in rule
+        }
+        for tool, args in (rules if path_rules is None else path_rules).items()
+    }
+
+    def resolves_path(tool: str, arg: str) -> bool:
+        return any(
+            arg in keys or "*" in keys
+            for keys in (path_args.get("*", set()), path_args.get(tool, set()))
+        )
 
     def violation(call: ToolCall, arg: str, name: str) -> Decision:
         return Decision(
@@ -397,7 +503,7 @@ def arg_rules(rules: dict) -> Policy:
         type_name = constraint.get("type")
         if type_name:
             expected = _TYPES[type_name]
-            valid = type(value) is expected
+            valid = type(value) is expected or (expected is float and type(value) is int)
             if not valid:
                 return violation(call, arg, "type")
         if any(
@@ -415,7 +521,7 @@ def arg_rules(rules: dict) -> Policy:
                 too_long = True
             if too_long:
                 return violation(call, arg, "max_len")
-        if "enum" in constraint and value not in constraint["enum"]:
+        if "enum" in constraint and not any(_enum_equal(value, choice) for choice in constraint["enum"]):
             return violation(call, arg, "enum")
         if "matches" in constraint:
             pattern = constraint["matches"]
@@ -429,8 +535,7 @@ def arg_rules(rules: dict) -> Policy:
                 pattern.search(item) is None for item in strings
             ):
                 return violation(call, arg, "matches")
-        path_rule = "within" in constraint or "outside" in constraint
-        if path_rule and "denies" in constraint:
+        if "denies" in constraint and resolves_path(call.norm_tool, arg):
             resolved = _resolved_path(value)
             if resolved is not None and constraint["denies"].search(resolved):
                 return violation(call, arg, "denies")
@@ -453,14 +558,16 @@ def arg_rules(rules: dict) -> Policy:
             if not values or any(not isinstance(item, str) for item in values):
                 return violation(call, arg, "allow_hosts")
             for item in values:
-                email = "@" in item and "://" not in item
-                if "," in item or any(
-                    char.isspace() or unicodedata.category(char) == "Cc"
-                    or (email and char in '<>;"\\')
-                    for char in item
-                ):
+                if "," in item:
                     return violation(call, arg, "allow_hosts")
-                host = _host(item, constraint.get("schemes", ("http", "https")))
+                if arg in MAILBOX_ARGS:
+                    host = _email_host(item)
+                elif "schemes" in constraint or arg in {"url", "urls"} or "://" in item:
+                    host = _url_host(item, constraint.get("schemes", _HTTP_SCHEMES))
+                elif "@" in item:
+                    host = _email_host(item)
+                else:
+                    host = _hostname(item)
                 if host is None or not _host_allowed(host, constraint["allow_hosts"]):
                     return violation(call, arg, "allow_hosts")
         for key in ("within", "outside"):
@@ -473,6 +580,12 @@ def arg_rules(rules: dict) -> Policy:
                 roots = [_root(root, call.context) for root in constraint[key]]
                 if resolved is None or any(root is None for root in roots):
                     return violation(call, arg, key)
+                if key == "within" and any(raw.startswith("$cwd/") for raw in constraint[key]):
+                    cwd = _root("$cwd", call.context)
+                    roots = [
+                        root for raw, root in zip(constraint[key], roots)
+                        if not raw.startswith("$cwd/") or (cwd is not None and _contains(cwd, resolved))
+                    ]
                 contains = _contains if key == "within" else _outside_root_contains
                 inside = any(contains(root, resolved) for root in roots if root is not None)
                 if inside != (key == "within"):
@@ -565,7 +678,7 @@ def arg_rules(rules: dict) -> Policy:
             patterns = [rule["denies"] for rule in constraints]
             if matches(key, patterns):
                 continue
-            if any("within" in rule or "outside" in rule for rule in constraints):
+            if patterns and resolves_path(normalize_name(tool), match_arg_key(key)):
                 resolved = _resolved_path(value)
                 if resolved is not None and matches(resolved, patterns):
                     result[key] = "[REDACTED]"

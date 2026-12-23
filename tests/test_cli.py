@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from cheoyong.__main__ import main
 
 
@@ -199,6 +201,44 @@ def test_doctor_runs_cases_from_installed_policy(tmp_path, monkeypatch, capsys):
     assert "1/1 cases passed" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("filename", ["settings.json", "settings.local.json"])
+def test_doctor_checks_project_settings(tmp_path, monkeypatch, capsys, filename):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr("cheoyong.__main__.shutil.which", lambda _: "/bin/cheoyong-hook")
+    monkeypatch.setattr("cheoyong.__main__._managed_settings_path", lambda: None)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    assert main(["init", "--observe", "--write"]) == 0
+    project_settings = tmp_path / ".claude" / filename
+    project_settings.parent.mkdir()
+    project_settings.write_text('{"disableAllHooks": true}')
+    assert main(["doctor", "--cwd", str(tmp_path)]) == 1
+    captured = capsys.readouterr()
+    assert str(project_settings) in captured.err
+    assert "covers all tools" not in captured.out
+
+
+def test_doctor_requires_managed_hook_when_restricted(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("cheoyong.__main__.shutil.which", lambda _: "/bin/cheoyong-hook")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    managed = tmp_path / "managed-settings.json"
+    monkeypatch.setattr("cheoyong.__main__._managed_settings_path", lambda: managed)
+    assert main(["init", "--write"]) == 0
+    managed.write_text('{"allowManagedHooksOnly": true}')
+    assert main(["doctor", "--cwd", str(tmp_path)]) == 1
+    assert "allowManagedHooksOnly" in capsys.readouterr().err
+    config = json.loads((tmp_path / ".claude/settings.json").read_text())
+    managed.write_text(json.dumps(config | {"allowManagedHooksOnly": True}))
+    assert main(["doctor", "--cwd", str(tmp_path)]) == 0
+    managed.write_text(json.dumps(config | {"disableAllHooks": True}))
+    assert main(["doctor", "--cwd", str(tmp_path)]) == 1
+    assert str(managed) in capsys.readouterr().err
+
+
 def test_check_help_lists_only_check_options(capsys):
     import pytest
 
@@ -245,3 +285,279 @@ def test_replay_surfaces_new_allows_against_a_baseline(tmp_path, capsys):
         "checked": 2, "skipped": 0,
         "changes": [{"tool": "Read", "policy": "tool_allowlist", "from": "deny", "to": "allow", "count": 1}],
     }
+
+
+def test_suggest_scopes_paths_and_requires_review_for_redacted_command(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    import yaml
+
+    home = tmp_path / "home"
+    project = home / "project"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    log = tmp_path / "observe.jsonl"
+    rows = [
+        {"tool": "Bash", "effect": "allow", "args": {"command": "<redacted>"}},
+        {"tool": "Read", "effect": "allow", "args": {"file_path": str(project / "main.py")}},
+        {"tool": "Read", "effect": "allow", "args": {"file_path": str(home / ".ssh/config")}},
+    ]
+    log.write_text("\n".join(map(json.dumps, rows)))
+    assert main(["suggest", str(log)]) == 0
+    draft = capsys.readouterr().out
+    rules = yaml.safe_load(draft)["tools"]
+    path_rule = rules["Read"]["args"]["file_path"]
+    assert path_rule["within"] == ["$cwd"]
+    assert "~/.ssh" in path_rule["outside"] and "denies" in path_rule
+    assert rules["Bash"]["args"] == {"command": {"type": "str"}}
+    assert rules["Bash"]["sensitive"] is True
+    policy = tmp_path / "draft.yaml"
+    policy.write_text(draft)
+    assert main(["test", str(policy), "--cwd", str(project)]) == 0
+    args = json.dumps({"command": "echo sample", "dangerouslyDisableSandbox": True})
+    assert main(["check", str(policy), "Bash", args]) == 2
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["effect"] == "deny"
+
+
+def test_doctor_reports_unsafe_hook_configuration(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("cheoyong.__main__.shutil.which", lambda _: "/bin/cheoyong-hook")
+    assert main(["init", "--write"]) == 0
+    settings = tmp_path / ".claude/settings.json"
+    original = settings.read_text()
+    for change, message in [
+        ({"matcher": "Read"}, "matcher must cover"),
+        ({"if": "Read"}, "matcher must cover"),
+        ({"async": True}, "synchronously"),
+        ({"onFailure": None}, "onFailure"),
+        ({"flags": " --shadow"}, "shadow mode"),
+        ({"flags": " --phase post"}, "mismatched --phase"),
+    ]:
+        config = json.loads(original)
+        group = config["hooks"]["PreToolUse"][0]
+        hook = group["hooks"][0]
+        if "matcher" in change:
+            group.update(change)
+        elif "flags" in change:
+            hook["command"] += change["flags"]
+        else:
+            hook.update(change)
+        settings.write_text(json.dumps(config))
+        assert main(["doctor"]) == 1
+        out = capsys.readouterr()
+        assert message in out.err
+        assert "cases passed" not in out.out
+
+
+def test_replay_ci_gate_reports_first_line_and_skips_omitted_input(tmp_path, capsys):
+    candidate = tmp_path / "candidate.yaml"
+    candidate.write_text("version: 1\ndefault: deny\ntools: {Read: {allow: true}}\n")
+    baseline = tmp_path / "baseline.yaml"
+    baseline.write_text("version: 1\ndefault: deny\n")
+    log = tmp_path / "audit.jsonl"
+    record = {"ts": "2026-01-01T12:00:00Z", "context": {}, "effect": "deny",
+              "tool": "Read", "args": {}}
+    log.write_text("\n".join(map(json.dumps, [record | {"args_omitted": True}, record, record])))
+    flags = [str(log), "--baseline", str(baseline), "--fail-on-new-allows"]
+    assert main(["replay", str(candidate), *flags]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert (result["checked"], result["skipped"]) == (2, 1)
+    assert result["changes"] == [{
+        "tool": "Read", "policy": "tool_allowlist", "from": "deny", "to": "allow",
+        "count": 2, "first_audit_line": 2,
+    }]
+    assert main(["replay", str(baseline), *flags]) == 0
+
+
+def test_replay_gate_requires_evaluated_calls_and_accepts_literal_markers(tmp_path, capsys):
+    from cheoyong.audit import AuditLog
+
+    policy = tmp_path / "policy.yaml"
+    policy.write_text("version: 1\ndefault: allow\n")
+    log = tmp_path / "audit.jsonl"
+    command = ["replay", str(policy), str(log), "--baseline", str(policy), "--fail-on-new-allows"]
+    record = {"ts": "2026-01-01T12:00:00Z", "context": {}, "effect": "allow", "cheoyong_version": "0.2.0",
+              "tool": "Write", "args": {"content": "fixture value"}}
+    log.touch()
+    assert main(command) == 2
+    assert json.loads(capsys.readouterr().out)["checked"] == 0
+    AuditLog(log, redact=["content"]).write(record)
+    with log.open("a") as file:
+        file.write(json.dumps(record | {"args": {"content": "<redacted>"}}) + "\n")
+    assert main(command) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert (result["checked"], result["skipped"]) == (0, 2)
+    AuditLog(log).write(record | {"args": {"content": "<redacted>", "title": "[REDACTED]"}})
+    assert main(command) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert (result["checked"], result["skipped"]) == (1, 2)
+
+
+def test_doctor_requires_matching_post_hook_for_taint(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("cheoyong.__main__.shutil.which", lambda _: "/bin/cheoyong-hook")
+    assert main(["init", "--write"]) == 0
+    settings = tmp_path / ".claude/settings.json"
+    original = settings.read_text()
+    assert main(["doctor"]) == 0
+    for change in ("missing", "duplicate", "policy", "state", "phase"):
+        config = json.loads(original)
+        hooks = config["hooks"]
+        post = hooks["PostToolUse"]
+        if change == "missing":
+            del hooks["PostToolUse"]
+        elif change == "duplicate":
+            post.extend(post[:])
+        else:
+            post[0]["hooks"][0]["command"] += {
+                "policy": " --policy other.yaml",
+                "state": " --state-dir other-state",
+                "phase": " --phase pre",
+            }[change]
+        settings.write_text(json.dumps(config))
+        assert main(["doctor"]) == 1
+        assert "PostToolUse" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("pattern", "source_tool"), [
+    ("WebFetch", "WebFetch"), ("'mcp__docs__*'", "mcp__docs__read"),
+])
+def test_replay_reconstructs_each_policys_sessions(tmp_path, capsys, pattern, source_tool):
+    baseline = tmp_path / "base.yaml"
+    candidate = tmp_path / "candidate.yaml"
+    policy = """\
+version: 1
+default: allow
+taint: {sources: [WebFetch]}
+tools: {Bash: {when_tainted: deny}}
+"""
+    baseline.write_text(policy.replace("WebFetch", pattern))
+    candidate.write_text(policy.replace("[WebFetch]", "[WebSearch]"))
+    log = tmp_path / "audit.jsonl"
+    record = {"ts": "2026-01-01T12:00:00Z", "args": {}}
+    source = record | {"tool": source_tool, "effect": "allow", "context": {"session_id": "a", "tainted": False}}
+    outbound = record | {"tool": "Bash", "effect": "deny", "context": {"session_id": "a", "tainted": True}}
+    other = outbound | {"effect": "allow", "context": {"session_id": "b", "tainted": True}}
+    log.write_text("\n".join(map(json.dumps, [source, outbound, other])))
+    flags = ["replay", str(candidate), str(log), "--baseline", str(baseline), "--fail-on-new-allows"]
+    assert main(flags) == 2
+    assert [(row["tool"], row["first_audit_line"], row["count"])
+            for row in json.loads(capsys.readouterr().out)["changes"]] == [("Bash", 2, 1)]
+    log.write_text("\n".join(map(json.dumps, [source | {"args_omitted": True}, outbound])))
+    assert main(flags) == 1
+    assert "audit line 1" in capsys.readouterr().err
+
+
+def test_cases_use_session_context_and_check_baseline(tmp_path, capsys):
+    candidate = tmp_path / "candidate.yaml"
+    candidate.write_text("""\
+version: 1
+default: allow
+tools:
+  Read:
+    rate_limit: {max: 1, per_seconds: 60, key: [session_id]}
+cases:
+  - {tool: Read, context: {session_id: a}, expect: allow}
+  - {tool: Read, context: {session_id: b}, expect: allow}
+  - {tool: Read, context: {session_id: a}, expect: deny}
+""")
+    baseline = tmp_path / "baseline.yaml"
+    baseline.write_text("version: 1\ndefault: deny\n")
+    flags = ["test", str(candidate)]
+    assert main(flags) == 0
+    assert main([*flags, "--baseline", str(baseline)]) == 2
+    output = capsys.readouterr().out
+    assert "3/3 cases passed" in output
+    assert "NEW ALLOW case 1 (Read): deny -> allow" in output
+    assert "NEW ALLOW case 2 (Read): deny -> allow" in output
+    assert "NEW ALLOW case 3" not in output
+
+
+def test_suggest_requires_read_path_and_uses_project_relative_roots(tmp_path, capsys):
+    import yaml
+
+    log = tmp_path / "audit.jsonl"
+    project = tmp_path / "first"
+    log.write_text(json.dumps({
+        "tool": "Read", "effect": "allow", "context": {"cwd": str(project)},
+        "args": {"file_path": str(project / "src" / "main.py")},
+    }))
+    assert main(["suggest", str(log)]) == 0
+    draft = capsys.readouterr().out
+    assert str(project) not in draft
+    rule = yaml.safe_load(draft)["tools"]["Read"]["args"]["file_path"]
+    assert rule["required"] is True and rule["within"] == ["$cwd/src"]
+    policy = tmp_path / "draft.yaml"
+    policy.write_text(draft)
+    cwd = ["--cwd", str(tmp_path / "second")]
+    assert main(["test", str(policy), *cwd]) == 0
+    assert main(["check", str(policy), "Read", "{}", *cwd]) == 2
+    assert main(["check", str(policy), "Read", json.dumps({"file_path": str(project / "src/main.py")}), *cwd]) == 2
+    (project / "src").mkdir(parents=True)
+    (tmp_path / "second").mkdir()
+    (tmp_path / "second/src").symlink_to(project / "src", target_is_directory=True)
+    assert main(["check", str(policy), "Read", json.dumps({
+        "file_path": str(tmp_path / "second/src/main.py")
+    }), *cwd]) == 2
+
+
+def test_suggest_requires_inferred_mcp_path(tmp_path, capsys):
+    log = tmp_path / "audit.jsonl"
+    tool = "mcp__files__read"
+    log.write_text(json.dumps({
+        "tool": tool, "effect": "allow", "context": {"cwd": str(tmp_path)},
+        "args": {"target": str(tmp_path / "notes.txt")},
+    }))
+    assert main(["suggest", str(log)]) == 0
+    policy = tmp_path / "draft.yaml"
+    policy.write_text(capsys.readouterr().out)
+    assert main(["test", str(policy), "--cwd", str(tmp_path)]) == 0
+    assert main(["check", str(policy), tool, "{}"]) == 2
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_suggest_requires_inferred_mcp_url_and_preserves_scheme(tmp_path, capsys, scheme):
+    tool = "mcp__docs__fetch"
+    log = tmp_path / "audit.jsonl"
+    url = f"{scheme}://example.com/"
+    log.write_text(json.dumps({"tool": tool, "effect": "allow", "args": {"destination": url}}))
+    assert main(["suggest", str(log)]) == 0
+    policy = tmp_path / "draft.yaml"
+    policy.write_text(capsys.readouterr().out)
+    assert main(["test", str(policy)]) == 0
+    check = ["check", str(policy), tool]
+    other = "http" if scheme == "https" else "https"
+    assert main([*check, json.dumps({"destination": url})]) == 0
+    assert main([*check, json.dumps({"destination": f"{other}://example.com/"})]) == 2
+    assert main([*check, "{}"]) == 2
+
+
+def test_policy_diff_shows_tightening_with_rule_names(tmp_path, capsys):
+    candidate = tmp_path / "candidate.yaml"
+    candidate.write_text("version: 1\ndefault: deny\n")
+    baseline = tmp_path / "baseline.yaml"
+    baseline.write_text("version: 1\ndefault: deny\ntools: {Read: {allow: true}}\n")
+    cases = tmp_path / "cases.yaml"
+    cases.write_text("cases: [{tool: Read, args: {}, expect: deny}, {tool: Write, args: {}, expect: deny}]\n")
+    assert main(["test", str(candidate), "--cases", str(cases),
+                 "--baseline", str(baseline), "--show-changes"]) == 0
+    output = capsys.readouterr().out
+    assert "CHANGED case 1 (Read): allow -> deny [tool_allowlist -> default]" in output
+    assert "case 2" not in output
+
+
+def test_shared_cases_score_and_compare_an_independent_policy(tmp_path, capsys):
+    policy = tmp_path / "candidate.yaml"
+    baseline = tmp_path / "baseline.yaml"
+    cases = tmp_path / "cases.yaml"
+    policy.write_text("version: 1\ndefault: allow\n")
+    baseline.write_text("version: 1\ndefault: deny\n")
+    cases.write_text("cases: [{tool: Read, args: {}, expect: allow}]\n")
+    args = ["test", str(policy), "--cases", str(cases)]
+    assert main(args) == 0
+    assert "1/1 cases passed" in capsys.readouterr().out
+    assert main([*args, "--baseline", str(baseline)]) == 2
+    assert "NEW ALLOW case 1 (Read)" in capsys.readouterr().out

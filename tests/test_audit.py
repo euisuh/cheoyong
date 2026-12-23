@@ -102,7 +102,7 @@ def test_policy_exception_is_denied_and_recorded():
     ).check("tool", {})
     assert decision.effect is Effect.DENY
     assert audit.records[0]["effect"] == "deny"
-    assert "ValueError('broken')" in audit.records[0]["error"]
+    assert audit.records[0]["error"] == "ValueError"  # category only; message may hold secrets
 
 
 def test_record_is_written_when_escalation_resolves():
@@ -190,3 +190,28 @@ def test_denied_call_retains_rewritten_args_in_audit(tmp_path):
     wall = Cheoyong.from_file(str(policy))
     assert wall.check("send_email", {"body": "SECRET", "to": "a@invalid.test"}).effect is Effect.DENY
     assert wall.audit.records[0]["args"] == {"body": "[REDACTED]", "to": "a@invalid.test"}
+
+
+def test_confusable_redaction_covers_context_and_exception_messages():
+    canary = "fixture-private-value"
+
+    def broken_policy(call):
+        raise ValueError(call.args["tоken"])
+
+    audit = AuditLog(redact=["token"])
+    wall = cheoyong.Cheoyong([broken_policy], default=Effect.ALLOW, audit=audit)
+    decision = wall.check("tool", {"tоken": canary}, {"metadata": {"tоken": canary}})
+    record = audit.records[0]
+    assert canary not in json.dumps(record)
+    assert canary not in decision.reason
+    assert record["error"] == "ValueError"
+    assert record["args"] == {"tоken": "<redacted>"}
+    assert record["context"] == {"metadata": {"tоken": "<redacted>"}}
+
+
+def test_audit_marks_input_omitted_by_normalization():
+    audit = AuditLog()
+    wall = cheoyong.Cheoyong([], default=Effect.ALLOW, audit=audit)
+    assert wall.check("tool", {"text": "a" * (4 * 1024 * 1024 + 1)}).effect is Effect.DENY
+    assert audit.records[0]["args_omitted"] is True
+    assert audit.records[0]["args"] == {}
