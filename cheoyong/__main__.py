@@ -14,10 +14,12 @@ import sys
 import tempfile
 from typing import Any
 import unicodedata
+from urllib.parse import urlsplit
 
 import yaml
 
 from . import __version__
+from .audit import masked_keys
 from .engine import Cheoyong
 from .hook import hook_parser
 from .loader import _load, _load_policy, _validate_audit, load_cases, load_policy_file
@@ -37,6 +39,7 @@ def _expand_cwd(value: Any, cwd: Path) -> Any:
 
 def _run_cases(
     policy: Path, cwd: Path, baseline: Path | None = None, cases_path: Path | None = None,
+    show_changes: bool = False,
 ) -> int:
     try:
         cases = load_cases(cases_path or policy)
@@ -57,15 +60,21 @@ def _run_cases(
     for number, case in enumerate(cases, 1):
         tool_args = _expand_cwd(case["args"], cwd)
         context = {"cwd": str(cwd), **case["context"]}
-        got = wall.check(case["tool"], tool_args, context, defer_escalation=True).effect.value
+        decision = wall.check(case["tool"], tool_args, context, defer_escalation=True)
+        got = decision.effect.value
         if got != case["expect"]:
             failed += 1
             print(f"FAIL {case['tool']} {json.dumps(case['args'])}: expected {case['expect']}, got {got}")
         if original is not None:
-            before = original.check(case["tool"], tool_args, context, defer_escalation=True).effect
-            if before is not Effect.ALLOW and got == "allow":
+            previous_decision = original.check(case["tool"], tool_args, context, defer_escalation=True)
+            before = previous_decision.effect.value
+            new_allow = before != "allow" and got == "allow"
+            if new_allow:
                 regressions += 1
-                print(f"NEW ALLOW case {number} ({case['tool']}): {before.value} -> allow")
+            if new_allow or (show_changes and before != got):
+                label = "NEW ALLOW" if new_allow else "CHANGED"
+                detail = f" [{previous_decision.policy} -> {decision.policy}]" if show_changes else ""
+                print(f"{label} case {number} ({case['tool']}): {before} -> {got}{detail}")
     print(f"{len(cases) - failed}/{len(cases)} cases passed")
     return 2 if failed or regressions else 0
 
@@ -222,19 +231,51 @@ def _init(*, write: bool, observe: bool) -> int:
     return 0
 
 
+def _managed_settings_path() -> Path | None:
+    directory = {
+        "darwin": "/Library/Application Support/ClaudeCode",
+        "linux": "/etc/claude-code",
+        "win32": r"C:\Program Files\ClaudeCode",
+    }.get(sys.platform)
+    return Path(directory) / "managed-settings.json" if directory else None
+
+
 def _doctor(cwd: Path) -> int:
-    settings = Path.home() / ".claude" / "settings.json"
+    user_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    managed = _managed_settings_path()
+    paths = dict.fromkeys([
+        user_dir / "settings.json", cwd / ".claude/settings.json", cwd / ".claude/settings.local.json", managed,
+    ])
+    config: dict = {"hooks": {}}
+    configs: dict[Path, dict] = {}
     try:
-        config = json.loads(settings.read_text(encoding="utf-8"))
-        if config.get("disableAllHooks"):
-            raise ValueError("hooks are disabled")
+        for settings in paths:
+            if settings is None:
+                continue
+            try:
+                current = json.loads(settings.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            if not isinstance(current, dict):
+                raise ValueError(f"{settings}: expected a JSON object")
+            if current.get("disableAllHooks"):
+                raise ValueError(f"{settings}: hooks are disabled")
+            configs[settings] = current
+        if any(current.get("allowManagedHooksOnly") for current in configs.values()):
+            if managed is None or not list(_hook_commands(configs.get(managed, {}), "PreToolUse")):
+                raise ValueError("allowManagedHooksOnly requires a managed cheoyong hook")
+            config = configs[managed]
+        else:
+            for current in configs.values():
+                for event in ("PreToolUse", "PostToolUse"):
+                    config["hooks"].setdefault(event, []).extend(current.get("hooks", {}).get(event, []))
         options = _hook_options(config, "PreToolUse", "pre")
         resolved = Path(options.policy)
         _, default, _, sources = _load_policy(resolved, audit_enabled=False)
         if sources:
             _check_companion(config, options)
     except (OSError, ValueError, PolicyError, KeyError, TypeError, AttributeError, RecursionError) as exc:
-        print(f"Cannot check {settings}: {exc}", file=sys.stderr)
+        print(f"Cannot verify Claude Code hooks: {exc}", file=sys.stderr)
         return 1
     print(f"PreToolUse hook covers all tools, runs synchronously, and blocks on failure (policy default: {default.value})")
     return _run_cases(resolved, cwd)
@@ -276,18 +317,6 @@ def _audit(path: Path) -> int:
     return 0
 
 
-def _masked_keys(value: Any) -> Iterator[str]:
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if item == "<redacted>":
-                yield match_arg_key(key)
-            else:
-                yield from _masked_keys(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _masked_keys(item)
-
-
 def _suggest(path: Path, source: Path | None) -> int:
     """Draft a deny-by-default policy from the allowed calls in an audit log."""
     seen: dict[str, list[tuple[dict, str | None]]] = {}
@@ -307,7 +336,7 @@ def _suggest(path: Path, source: Path | None) -> int:
                 except (ValueError, KeyError, TypeError):
                     print(f"{path}:{number}: invalid audit record", file=sys.stderr)
                     return 1
-                redact.update(_masked_keys(args))
+                redact.update(masked_keys(args))
                 if effect == "allow" and tool and not record.get("args_omitted"):
                     context = record.get("context")
                     cwd = _root("$cwd", context) if isinstance(context, dict) else None
@@ -396,15 +425,16 @@ def _suggest(path: Path, source: Path | None) -> int:
                 and all(hosts := [_url_host(v) for v in values])
             ):
                 allowed_hosts = sorted({host for host in hosts if host is not None})
-                rule.update(allow_hosts=allowed_hosts, schemes=["http", "https"])
-                fixture[key] = f"https://{allowed_hosts[0]}/"
+                schemes = sorted({urlsplit(value).scheme for value in values})
+                rule.update(allow_hosts=allowed_hosts, schemes=schemes)
+                fixture[key] = f"{schemes[0]}://{allowed_hosts[0]}/"
             else:
                 approval = True
             if masked:
                 approval = True
             if (
                 (key in required and (not masked or path_key))
-                or (normalize_name(tool).startswith("mcp__") and "within" in rule)
+                or (normalize_name(tool).startswith("mcp__") and ("within" in rule or "allow_hosts" in rule))
             ):
                 rule["required"] = True
             rules[key] = rule
@@ -474,8 +504,9 @@ def _replay(
                 name = tool if isinstance(tool, str) else None
                 if tool is None or any(record.get(flag) for flag in (
                     "rewritten", "args_redacted", "args_omitted", "context_redacted"
-                )) or record.get("policy") == "normalization" or any(
-                    marker in json.dumps(args) for marker in ("<redacted>", "[REDACTED]")
+                )) or record.get("policy") == "normalization" or (
+                    "args_redacted" not in record and "cheoyong_version" in record
+                    and any(masked_keys(args))
                 ):
                     if name is not None and (is_taint_source(name, sources) or is_taint_source(name, original_sources)):
                         print(f"{audit}:{number}: cannot reconstruct taint from a skipped source call (audit line {number})",
@@ -512,6 +543,9 @@ def _replay(
             for (tool, rule, before, after), count in sorted(changes.items())
         ],
     }, indent=2))
+    if fail_on_new_allows and not checked:
+        print("Replay gate evaluated zero calls", file=sys.stderr)
+        return 2
     return 2 if fail_on_new_allows and changes else 0
 
 
@@ -528,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
     test.add_argument("path", type=Path, metavar="POLICY")
     test.add_argument("--cases", type=Path, help="run a shared cases file against this policy")
     test.add_argument("--baseline", type=Path, help="also fail if a case becomes allowed compared with this policy")
+    test.add_argument("--show-changes", action="store_true", help="show all decision changes and their rules with --baseline")
     doctor = commands.add_parser("doctor", help="check the installed Claude Code hook and run its policy cases")
     for command in (check, test, doctor):
         command.add_argument("--cwd", type=Path, default=Path.cwd(), help="project directory for path rules")
@@ -546,7 +581,7 @@ def main(argv: list[str] | None = None) -> int:
     replay.add_argument("--new-allows", action="store_true", help="show only calls that become allowed")
     replay.add_argument(
         "--fail-on-new-allows", action="store_true",
-        help="require --baseline, report audit line numbers, and exit 2 on newly allowed calls",
+        help="require --baseline, report audit line numbers, and exit 2 on newly allowed calls or zero evaluated calls",
     )
     args = parser.parse_args(argv)
     if args.command == "init":
@@ -565,7 +600,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "suggest":
         return _suggest(args.path, args.from_policy)
     if args.command == "test":
-        return _run_cases(args.path, args.cwd, args.baseline, args.cases)
+        if args.show_changes and args.baseline is None:
+            test.error("--show-changes requires --baseline")
+        return _run_cases(args.path, args.cwd, args.baseline, args.cases, args.show_changes)
     try:
         tool_args = json.loads(args.args)
         policies, default, _ = load_policy_file(args.path, audit_enabled=False)

@@ -102,9 +102,10 @@ def main(argv: list[str] | None = None) -> int:
             {"session_id": session, "cwd": event.get("cwd"), "tainted": tainted},
             allow_rewrite=args.rewrite_input,
             defer_escalation=True,
+            # Reserve taint before allowing or asking, even if PostToolUse never runs.
+            before_commit=(lambda: taint.mark(session_key)) if source and not args.shadow else None,
         )
-        # Reserve taint before returning permission, even if the result hook never runs.
-        if source and (args.shadow or decision.effect is not Effect.DENY):
+        if source and args.shadow:
             taint.mark(session_key)
     except json.JSONDecodeError as exc:
         print(f"{error_prefix}: JSONDecodeError: malformed JSON at line {exc.lineno}, column {exc.colno}",

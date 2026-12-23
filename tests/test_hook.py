@@ -295,6 +295,25 @@ def test_taint_blocks_outbound_tools_after_untrusted_read(monkeypatch, capsys, t
     assert go("pre", other)[0] == 0  # taint is per session
 
 
+@pytest.mark.parametrize("escalated", [False, True])
+def test_taint_persistence_failure_audits_denial(monkeypatch, tmp_path, escalated):
+    policy = tmp_path / "p.yaml"
+    policy.write_text(TAINT_POLICY + ("  WebFetch: {sensitive: true}\n" if escalated else ""))
+    log = tmp_path / "audit.jsonl"
+
+    def fail_mark(self, session):
+        raise OSError("fixture-private")
+
+    monkeypatch.setattr("cheoyong.hook.TaintStore.mark", fail_mark)
+    monkeypatch.setattr("sys.stdin", io.StringIO(event("WebFetch", url="https://example.com")))
+    assert main(["--policy", str(policy), "--state-dir", str(tmp_path), "--audit", str(log)]) == 2
+    record, = map(json.loads, log.read_text().splitlines())
+    assert record["effect"] == "deny"
+    assert record["error"] == "OSError"
+    assert record["escalated"] is escalated
+    assert "fixture-private" not in log.read_text()
+
+
 def test_when_tainted_requires_sources(tmp_path) -> None:
     from cheoyong.loader import load_policy_file
     from cheoyong.types import PolicyError

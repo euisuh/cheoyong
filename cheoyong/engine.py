@@ -94,9 +94,10 @@ class Cheoyong:
         *,
         allow_rewrite: bool = True,
         defer_escalation: bool = False,
+        before_commit: Callable[[], None] | None = None,
     ) -> Decision:
         try:
-            return self._check(tool, args, context, allow_rewrite, defer_escalation)
+            return self._check(tool, args, context, allow_rewrite, defer_escalation, before_commit)
         except (OSError, ValueError) as exc:
             return Decision(Effect.DENY, f"audit_error: {type(exc).__name__}", "audit_error", args)
 
@@ -107,6 +108,7 @@ class Cheoyong:
         context: dict[str, Any] | None,
         allow_rewrite: bool,
         defer_escalation: bool,
+        before_commit: Callable[[], None] | None,
     ) -> Decision:
         started = perf_counter()
         incoming_args: dict[str, Any] = {}
@@ -240,6 +242,8 @@ class Cheoyong:
                     return decision
                 decision = replace(decision, args=call.args)
                 try:
+                    if before_commit is not None:
+                        before_commit()
                     for policy in self.policies:
                         commit = getattr(policy, "commit", None)
                         if commit is not None:

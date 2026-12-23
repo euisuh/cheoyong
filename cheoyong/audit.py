@@ -1,10 +1,22 @@
 import json
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
 from .types import match_arg_key
+
+
+def masked_keys(value: Any) -> Iterator[str]:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str) and item == "<redacted>":
+                yield match_arg_key(key)
+            else:
+                yield from masked_keys(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from masked_keys(item)
 
 
 class AuditLog:
@@ -48,7 +60,13 @@ class AuditLog:
 
     def write(self, record: dict[str, Any]) -> None:
         prepared = dict(record)
-        prepared["args"] = self._redacted(prepared["args"])
+        args = self._redacted(prepared["args"])
+        if args != prepared["args"]:
+            prepared["args_redacted"] = True
+        elif any(masked_keys(args)):
+            # An explicit false distinguishes a literal marker from older audit masks.
+            prepared.setdefault("args_redacted", False)
+        prepared["args"] = args
         if "context" in prepared:
             context = self._redacted(prepared["context"])
             if context != prepared["context"]:

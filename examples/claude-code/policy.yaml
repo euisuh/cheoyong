@@ -66,7 +66,7 @@ tools:
       command:
         type: str
         required: true
-        denies: '\brm\s+-\w*[rf]\w*[rf]|\bgit\s+push\b.*(--force|\s-f\b)|\|\s*(ba|z)?sh\b|\bsudo\b'
+        denies: '\brm\s+-\w*[rf]\w*[rf]|\bgit\s+push\b.*(--force|\s-f\b)|\|\s*(ba|z)?sh\b|\bsudo\b|\.claude/settings'
       description: {type: str}
       timeout: {type: int}
       run_in_background: {type: bool}
@@ -79,6 +79,7 @@ tools:
 cases:
   - {tool: Bash, args: {command: git status}, expect: allow}
   - {tool: Bash, args: {command: rm -rf /}, expect: deny}
+  - {tool: Bash, args: {command: "touch .claude/settings.local.json"}, expect: deny}
   - {tool: Grep, args: {pattern: ".", path: ~/.ssh}, expect: deny}
   - {tool: Read, args: {file_path: ~/.ssh/id_rsa}, expect: deny}
   - {tool: mcp__x__y, args: {}, expect: deny}
