@@ -102,7 +102,7 @@ def test_policy_exception_is_denied_and_recorded():
     ).check("tool", {})
     assert decision.effect is Effect.DENY
     assert audit.records[0]["effect"] == "deny"
-    assert "ValueError('broken')" in audit.records[0]["error"]
+    assert audit.records[0]["error"] == "ValueError"  # category only; message may hold secrets
 
 
 def test_record_is_written_when_escalation_resolves():

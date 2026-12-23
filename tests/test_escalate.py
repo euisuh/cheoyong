@@ -68,7 +68,7 @@ def test_callback_exception_denies_and_is_audited() -> None:
 
     assert decision.effect is Effect.DENY
     assert audit.records[0]["approved"] is False
-    assert "RuntimeError('approval unavailable')" in audit.records[0]["error"]
+    assert audit.records[0]["error"] == "RuntimeError"  # category only; message may hold secrets
 
 
 @pytest.mark.parametrize("sensitive_first", [False, True])

@@ -127,6 +127,7 @@ sensitive:submit_order
 | `default` | Required. `deny` or `allow` for calls no rule decides. |
 | `tools.<name>.allow` | `true` allows the exact tool name. `false` denies the name and its normalized aliases. |
 | `tools.<name>.sensitive` | Escalate: the `escalate` callback must return `True` or the call is denied. |
+| `tools.<name>.when_tainted` | `deny` or `ask`: applies once the session is tainted (see [Session taint](#session-taint)). Requires top-level `taint.sources`. |
 | `tools.<name>.rate_limit` | `{max, per_seconds, key}`; sliding window, keyed by `context` fields. In process memory, or in a file when loaded with `state_dir` (the hook always does). |
 | `tools.<name>.args.<arg>` | Constraints: `required`, `type` (`str int float bool list dict`, exact types, with `float` accepting integer and floating-point JSON numbers and both numeric types excluding booleans), `max_len`, `enum`, `matches` (regex, every string must match, `..` denied), `denies` (regex, any string or key matching denies), `allow_hosts` (exact host, or `.suffix` for subdomains), `schemes` (URL schemes for `allow_hosts`, default `[http, https]`), `within` (list of absolute directories; the value must be an absolute path whose `os.path.realpath` is inside one of them), `outside` (list of paths the resolved argument must stay outside), `on_violation: redact` (for `denies`, replace the match instead of denying). |
 | `tools.<name>.args."*"` | Constraint applied to every argument. An empty `"*": {}` turns off strict arguments for that tool. |
@@ -231,6 +232,20 @@ The same applies to any loop that yields a tool name and an argument dict (OpenA
 | sensitive tool | exit 0 with `permissionDecision: "ask"`, so Claude Code prompts you |
 | allow that rewrote the input (redaction) | exit 0 with `updatedInput` when `--rewrite-input` is set, otherwise exit 2 |
 | any error: bad JSON, missing policy, exception | exit 2 |
+
+#### Session taint
+
+Block or prompt on outbound tools after the session read untrusted content, which per-call allowlists cannot express:
+
+```yaml
+taint:
+  sources: [WebFetch]      # using any of these marks the session
+tools:
+  Bash: {allow: true, when_tainted: ask}
+  Write: {allow: true, when_tainted: deny}
+```
+
+Add a PostToolUse hook running `cheoyong-hook --policy PATH --phase post` so sources mark the session; the PreToolUse hook then sets `context.tainted`. Taint is per `session_id`, stored in `<state-dir>/taint.json`, and never clears. Library callers pass `context={"tainted": True}`. A source that fails before PostToolUse runs does not taint.
 
 `cheoyong doctor` checks the user settings for a synchronous PreToolUse hook that covers every tool and input, runs with shadow mode off, and blocks on hook failure. It prints the policy default and then runs the policy cases.
 

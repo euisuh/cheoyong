@@ -255,3 +255,49 @@ def test_hook_reports_sanitized_event_errors(payload, message, monkeypatch, caps
     output = capsys.readouterr()
     assert message in output.err
     assert "fixture-private" not in output.err
+
+
+TAINT_POLICY = """\
+version: 1
+default: allow
+taint:
+  sources: [WebFetch]
+tools:
+  Bash:
+    when_tainted: deny
+  Write:
+    when_tainted: ask
+"""
+
+
+def test_taint_blocks_outbound_tools_after_untrusted_read(monkeypatch, capsys, tmp_path) -> None:
+    policy = tmp_path / "p.yaml"
+    policy.write_text(TAINT_POLICY)
+
+    def go(phase: str, stdin: str):
+        monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
+        code = main(["--policy", str(policy), "--state-dir", str(tmp_path / "st"), "--phase", phase])
+        out = capsys.readouterr()
+        return code, out.out, out.err
+
+    assert go("pre", event("Bash", command="ls"))[0] == 0
+    assert go("post", event("Read", file_path="/x"))[0] == 0  # not a source
+    assert go("pre", event("Bash", command="ls"))[0] == 0
+    assert go("post", event("WebFetch", url="https://example.com"))[0] == 0
+    code, _, err = go("pre", event("Bash", command="ls"))
+    assert code == 2 and "when_tainted:bash" in err
+    code, out, _ = go("pre", event("Write", file_path="/x", content=""))
+    assert code == 0 and '"permissionDecision": "ask"' in out
+    assert go("pre", event("Read", file_path="/x"))[0] == 0
+    other = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}, "session_id": "other"})
+    assert go("pre", other)[0] == 0  # taint is per session
+
+
+def test_when_tainted_requires_sources(tmp_path) -> None:
+    from cheoyong.loader import load_policy_file
+    from cheoyong.types import PolicyError
+
+    policy = tmp_path / "p.yaml"
+    policy.write_text("version: 1\ndefault: allow\ntools:\n  Bash:\n    when_tainted: deny\n")
+    with pytest.raises(PolicyError, match="taint.sources"):
+        load_policy_file(policy)

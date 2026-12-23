@@ -69,6 +69,57 @@ def sensitive(tools: Iterable[str]) -> Policy:
     return policy
 
 
+def when_tainted(tool: str, effect: Effect) -> Policy:
+    """Deny or escalate `tool` once the call context says the session is tainted."""
+    norm_tool = normalize_name(tool)
+
+    def policy(call: ToolCall) -> Decision | None:
+        if call.norm_tool == norm_tool and call.context.get("tainted") is True:
+            return Decision(
+                effect,
+                f"tool {call.tool!r} not allowed after untrusted content was read",
+                f"when_tainted:{norm_tool}",
+                call.args,
+            )
+        return None
+
+    return policy
+
+
+class TaintStore:
+    """Per-session taint flags in `taint.json`, shared across hook processes."""
+
+    def __init__(self, directory: str | Path) -> None:
+        self.path = Path(directory) / "taint.json"
+
+    def _read(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError(f"{self.path}: malformed taint state")
+        return data
+
+    def is_tainted(self, session: str) -> bool:
+        return self._read().get(session) is True  # reads never see partial writes: writes rename
+
+    def mark(self, session: str) -> None:
+        import fcntl
+
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(self.path.with_suffix(".lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = self._read()
+            fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".taint-")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    json.dump({**data, session: True}, file)
+                os.replace(tmp, self.path)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+
+
 def _reject_constant(name: str) -> float:
     raise ValueError(f"non-finite number {name} in rate-limit state")
 

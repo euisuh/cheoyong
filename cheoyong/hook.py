@@ -14,7 +14,9 @@ from pathlib import Path
 import sys
 
 from .engine import Cheoyong
-from .loader import load_policy_file
+from .loader import load_policy_file, taint_sources
+from .policies import TaintStore
+from .types import normalize_name
 from .types import Effect, PolicyError
 
 
@@ -31,6 +33,13 @@ def hook_parser() -> argparse.ArgumentParser:
         / "cheoyong",
         help="where rate-limit windows persist between hook calls "
         "(default: $CHEOYONG_STATE_DIR or $XDG_STATE_HOME/cheoyong)",
+    )
+    parser.add_argument(
+        "--phase",
+        choices=("pre", "post"),
+        default="pre",
+        help="pre (PreToolUse, default) decides; post (PostToolUse) marks the session tainted "
+        "after a taint.sources tool ran",
     )
     parser.add_argument("--audit", type=Path, help="fallback JSONL path when the policy has no audit.path")
     parser.add_argument("--rewrite-input", action="store_true", help="return rewritten inputs to Claude Code")
@@ -63,10 +72,17 @@ def main(argv: list[str] | None = None) -> int:
             if field not in event:
                 print(f"{error_prefix}: KeyError: {field!r}", file=sys.stderr)
                 return error_status
+        session = event.get("session_id")
+        taint = TaintStore(args.state_dir)
+        if args.phase == "post":
+            if isinstance(session, str) and normalize_name(event["tool_name"]) in taint_sources(args.policy):
+                taint.mark(session)
+            return 0
         try:
             policies, default, audit = load_policy_file(
                 args.policy, state_dir=args.state_dir, audit_fallback=args.audit
             )
+            tainted = bool(taint_sources(args.policy)) and isinstance(session, str) and taint.is_tainted(session)
         except (PolicyError, ValueError, OSError) as exc:
             print(f"{error_prefix}: policy error: {exc}", file=sys.stderr)
             return error_status
@@ -75,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
         decision = wall.check(
             event["tool_name"],
             tool_input,
-            {"session_id": event.get("session_id"), "cwd": event.get("cwd")},
+            {"session_id": session, "cwd": event.get("cwd"), "tainted": tainted},
             allow_rewrite=args.rewrite_input,
             defer_escalation=True,
         )

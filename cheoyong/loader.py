@@ -20,14 +20,15 @@ from .policies import (
     arg_rules,
     rate_limit,
     sensitive,
+    when_tainted,
     tool_allowlist,
     tool_denylist,
 )
 from .types import Effect, Policy, PolicyError, match_arg_key, normalize_name
 
 
-_TOP_KEYS = {"version", "default", "audit", "tools", "cases"}
-_TOOL_KEYS = {"allow", "args", "rate_limit", "sensitive"}
+_TOP_KEYS = {"version", "default", "audit", "tools", "cases", "taint"}
+_TOOL_KEYS = {"allow", "args", "rate_limit", "sensitive", "when_tainted"}
 _ARG_KEYS = {
     "required",
     "type",
@@ -159,6 +160,24 @@ def _validate_rate(value: Any, path: str) -> dict[str, Any]:
     return rate
 
 
+def _validate_taint(data: dict[str, Any]) -> list[str]:
+    if "taint" not in data:
+        return []
+    block = _mapping(data["taint"], "taint")
+    _reject_unknown(block, {"sources"}, "taint")
+    sources = block.get("sources")
+    if not isinstance(sources, list) or not sources or any(
+        not isinstance(name, str) or not name or normalize_name(name) == "*" for name in sources
+    ):
+        raise _error("taint.sources", "must be a non-empty list of tool names")
+    return sources
+
+
+def taint_sources(path: str | Path) -> frozenset[str]:
+    """Normalized names of tools whose use taints the session."""
+    return frozenset(normalize_name(name) for name in _validate_taint(_load(Path(path))))
+
+
 def _validate_audit(value: Any) -> dict[str, Any]:
     audit = _mapping(value, "audit")
     _reject_unknown(audit, _AUDIT_KEYS, "audit")
@@ -265,6 +284,8 @@ def load_policy_file(
             raise _error(f"tools.{name}.allow", "must be a boolean")
         if "sensitive" in block and not isinstance(block["sensitive"], bool):
             raise _error(f"tools.{name}.sensitive", "must be a boolean")
+        if "when_tainted" in block and block["when_tainted"] not in {"deny", "ask"}:
+            raise _error(f"tools.{name}.when_tainted", "must be 'deny' or 'ask'")
         item = dict(block)
         if "args" in block:
             item["args"] = _validate_args(block["args"], f"tools.{name}.args")
@@ -274,6 +295,9 @@ def load_policy_file(
             )
         validated[name] = item
 
+    taint = _validate_taint(data)
+    if not taint and any("when_tainted" in block for block in validated.values()):
+        raise _error("taint.sources", "required when a tool sets when_tainted")
     audit_config = _validate_audit(data["audit"]) if "audit" in data else None
     policies: list[Policy] = []
     global_args = validated.get("*", {}).get("args")
@@ -337,6 +361,13 @@ def load_policy_file(
         policies.append(
             _named(sensitive(sensitive_tools), f"sensitive:{','.join(sensitive_tools)}")
         )
+
+    for name, block in validated.items():
+        if "when_tainted" in block:
+            policies.append(
+                _named(when_tainted(name, Effect.DENY if block["when_tainted"] == "deny" else Effect.ESCALATE),
+                       f"when_tainted:{name}")
+            )
 
     if audit_config is not None and "path" in audit_config:
         audit_config = {**audit_config, "path": Path(path).absolute().parent / audit_config["path"]}
