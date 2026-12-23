@@ -292,6 +292,7 @@ def test_doctor_reports_unsafe_hook_configuration(tmp_path, monkeypatch, capsys)
         ({"async": True}, "synchronously"),
         ({"onFailure": None}, "onFailure"),
         ({"flags": " --shadow"}, "shadow mode"),
+        ({"flags": " --phase post"}, "mismatched --phase"),
     ]:
         config = json.loads(original)
         group = config["hooks"]["PreToolUse"][0]
@@ -327,3 +328,110 @@ def test_replay_ci_gate_reports_first_line_and_skips_omitted_input(tmp_path, cap
         "count": 2, "first_audit_line": 2,
     }]
     assert main(["replay", str(baseline), *flags]) == 0
+
+
+def test_doctor_requires_matching_post_hook_for_taint(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("cheoyong.__main__.shutil.which", lambda _: "/bin/cheoyong-hook")
+    assert main(["init", "--write"]) == 0
+    settings = tmp_path / ".claude/settings.json"
+    original = settings.read_text()
+    assert main(["doctor"]) == 0
+    for change in ("missing", "duplicate", "policy", "state", "phase"):
+        config = json.loads(original)
+        hooks = config["hooks"]
+        post = hooks["PostToolUse"]
+        if change == "missing":
+            del hooks["PostToolUse"]
+        elif change == "duplicate":
+            post.extend(post[:])
+        else:
+            post[0]["hooks"][0]["command"] += {
+                "policy": " --policy other.yaml",
+                "state": " --state-dir other-state",
+                "phase": " --phase pre",
+            }[change]
+        settings.write_text(json.dumps(config))
+        assert main(["doctor"]) == 1
+        assert "PostToolUse" in capsys.readouterr().err
+
+
+def test_replay_reconstructs_each_policys_sessions(tmp_path, capsys):
+    baseline = tmp_path / "base.yaml"
+    candidate = tmp_path / "candidate.yaml"
+    policy = """\
+version: 1
+default: allow
+taint: {sources: [WebFetch]}
+tools: {Bash: {when_tainted: deny}}
+"""
+    baseline.write_text(policy)
+    candidate.write_text(policy.replace("[WebFetch]", "[WebSearch]"))
+    log = tmp_path / "audit.jsonl"
+    record = {"ts": "2026-01-01T12:00:00Z", "args": {}}
+    source = record | {"tool": "WebFetch", "effect": "allow", "context": {"session_id": "a", "tainted": False}}
+    outbound = record | {"tool": "Bash", "effect": "deny", "context": {"session_id": "a", "tainted": True}}
+    other = outbound | {"effect": "allow", "context": {"session_id": "b", "tainted": True}}
+    log.write_text("\n".join(map(json.dumps, [source, outbound, other])))
+    flags = ["replay", str(candidate), str(log), "--baseline", str(baseline), "--fail-on-new-allows"]
+    assert main(flags) == 2
+    assert [(row["tool"], row["first_audit_line"], row["count"])
+            for row in json.loads(capsys.readouterr().out)["changes"]] == [("Bash", 2, 1)]
+    log.write_text("\n".join(map(json.dumps, [source | {"args_omitted": True}, outbound])))
+    assert main(flags) == 1
+    assert "audit line 1" in capsys.readouterr().err
+
+
+def test_cases_use_session_context_and_check_baseline(tmp_path, capsys):
+    candidate = tmp_path / "candidate.yaml"
+    candidate.write_text("""\
+version: 1
+default: allow
+tools:
+  Read:
+    rate_limit: {max: 1, per_seconds: 60, key: [session_id]}
+cases:
+  - {tool: Read, context: {session_id: a}, expect: allow}
+  - {tool: Read, context: {session_id: b}, expect: allow}
+  - {tool: Read, context: {session_id: a}, expect: deny}
+""")
+    baseline = tmp_path / "baseline.yaml"
+    baseline.write_text("version: 1\ndefault: deny\n")
+    flags = ["test", str(candidate)]
+    assert main(flags) == 0
+    assert main([*flags, "--baseline", str(baseline)]) == 2
+    output = capsys.readouterr().out
+    assert "3/3 cases passed" in output
+    assert "NEW ALLOW case 1 (Read): deny -> allow" in output
+    assert "NEW ALLOW case 2 (Read): deny -> allow" in output
+    assert "NEW ALLOW case 3" not in output
+
+
+def test_suggest_requires_read_path_and_uses_project_relative_roots(tmp_path, capsys):
+    import yaml
+
+    log = tmp_path / "audit.jsonl"
+    project = tmp_path / "first"
+    log.write_text(json.dumps({
+        "tool": "Read", "effect": "allow", "context": {"cwd": str(project)},
+        "args": {"file_path": str(project / "src" / "main.py")},
+    }))
+    assert main(["suggest", str(log)]) == 0
+    draft = capsys.readouterr().out
+    assert str(project) not in draft
+    rule = yaml.safe_load(draft)["tools"]["Read"]["args"]["file_path"]
+    assert rule["required"] is True and rule["within"] == ["$cwd/src"]
+    policy = tmp_path / "draft.yaml"
+    policy.write_text(draft)
+    cwd = ["--cwd", str(tmp_path / "second")]
+    assert main(["test", str(policy), *cwd]) == 0
+    assert main(["check", str(policy), "Read", "{}", *cwd]) == 2
+    assert main(["check", str(policy), "Read", json.dumps({"file_path": str(project / "src/main.py")}), *cwd]) == 2
+    (project / "src").mkdir(parents=True)
+    (tmp_path / "second").mkdir()
+    (tmp_path / "second/src").symlink_to(project / "src", target_is_directory=True)
+    assert main(["check", str(policy), "Read", json.dumps({
+        "file_path": str(tmp_path / "second/src/main.py")
+    }), *cwd]) == 2

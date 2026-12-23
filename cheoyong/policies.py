@@ -105,12 +105,17 @@ class TaintStore:
         return self._read().get(session) is True  # reads never see partial writes: writes rename
 
     def mark(self, session: str) -> None:
-        import fcntl
+        try:
+            import fcntl
+        except ImportError as exc:
+            raise OSError("session taint requires POSIX flock") from exc
 
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with open(self.path.with_suffix(".lock"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             data = self._read()
+            if data.get(session) is True:
+                return
             fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".taint-")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as file:
@@ -553,6 +558,12 @@ def arg_rules(rules: dict) -> Policy:
                 roots = [_root(root, call.context) for root in constraint[key]]
                 if resolved is None or any(root is None for root in roots):
                     return violation(call, arg, key)
+                if key == "within" and any(raw.startswith("$cwd/") for raw in constraint[key]):
+                    cwd = _root("$cwd", call.context)
+                    roots = [
+                        root for raw, root in zip(constraint[key], roots)
+                        if not raw.startswith("$cwd/") or (cwd is not None and _contains(cwd, resolved))
+                    ]
                 contains = _contains if key == "within" else _outside_root_contains
                 inside = any(contains(root, resolved) for root in roots if root is not None)
                 if inside != (key == "within"):

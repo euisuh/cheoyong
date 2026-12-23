@@ -3,6 +3,8 @@
 # Unlisted tools (including every mcp__* tool) are denied by `default: deny`.
 version: 1
 default: deny
+taint:
+  sources: [WebFetch]
 audit:
   redact: [content, old_string, new_string, command, prompt, pattern]
 tools:
@@ -53,6 +55,7 @@ tools:
       "*": {}
   Bash:
     allow: true
+    when_tainted: ask
     # Bash patterns are a speed bump. Enforce filesystem access with a sandbox.
     # Strict argument list: any other field (for example a sandbox override)
     # is denied as an unexpected argument.
@@ -88,3 +91,4 @@ cases:
   - {tool: Grep, args: {pattern: foo, glob: ~/outside/*.py}, expect: deny}
   - {tool: Grep, args: {pattern: foo, glob: ../outside/*.py}, expect: deny}
   - {tool: WebFetch, args: {url: "https://example.org/"}, expect: deny}
+  - {tool: Bash, args: {command: git status}, context: {tainted: true, session_id: example}, expect: escalate}

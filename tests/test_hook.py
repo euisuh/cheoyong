@@ -17,7 +17,7 @@ def run(monkeypatch, capsys, stdin: str, policy: str = POLICY):
 
 
 def event(tool, **tool_input):
-    return json.dumps({"tool_name": tool, "tool_input": tool_input, "session_id": "s"})
+    return json.dumps({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input, "session_id": "s"})
 
 
 def test_allowed_call_exits_zero_silently(monkeypatch, capsys) -> None:
@@ -275,7 +275,9 @@ def test_taint_blocks_outbound_tools_after_untrusted_read(monkeypatch, capsys, t
     policy.write_text(TAINT_POLICY)
 
     def go(phase: str, stdin: str):
-        monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
+        payload = json.loads(stdin)
+        payload["hook_event_name"] = {"pre": "PreToolUse", "post": "PostToolUse"}[phase]
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
         code = main(["--policy", str(policy), "--state-dir", str(tmp_path / "st"), "--phase", phase])
         out = capsys.readouterr()
         return code, out.out, out.err
@@ -301,3 +303,41 @@ def test_when_tainted_requires_sources(tmp_path) -> None:
     policy.write_text("version: 1\ndefault: allow\ntools:\n  Bash:\n    when_tainted: deny\n")
     with pytest.raises(PolicyError, match="taint.sources"):
         load_policy_file(policy)
+
+
+@pytest.mark.parametrize("phase", [None, "Other", "PreToolUse"])
+def test_post_flag_cannot_disable_pre_enforcement(monkeypatch, capsys, phase):
+    payload = json.loads(event("Bash", command="git status"))
+    payload["hook_event_name"] = phase
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    assert main(["--policy", POLICY, "--phase", "post"]) == 2
+    assert "hook event phase" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("session", [None, "", "  ", 42])
+def test_hook_requires_valid_session_with_taint(monkeypatch, capsys, tmp_path, session):
+    policy = tmp_path / "p.yaml"
+    policy.write_text(TAINT_POLICY)
+    payload = json.loads(event("Bash", command="git status"))
+    if session is None:
+        del payload["session_id"]
+    else:
+        payload["session_id"] = session
+    assert run(monkeypatch, capsys, json.dumps(payload), str(policy))[0] == 2
+
+
+def test_source_taints_before_oversized_post_event(monkeypatch, capsys, tmp_path):
+    policy = tmp_path / "p.yaml"
+    policy.write_text(TAINT_POLICY)
+    flags = ["--policy", str(policy), "--state-dir", str(tmp_path)]
+    monkeypatch.setattr("cheoyong.hook.MAX_EVENT_BYTES", 512)
+    source = event("WebFetch", url="https://example.org")
+    monkeypatch.setattr("sys.stdin", io.StringIO(source))
+    assert main(flags) == 0
+    post = json.loads(source) | {"hook_event_name": "PostToolUse", "tool_response": "x" * 512}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(post)))
+    assert main(flags) == 2
+    assert "exceeds" in capsys.readouterr().err
+    monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="git status")))
+    assert main(flags) == 2
+    assert "when_tainted:bash" in capsys.readouterr().err

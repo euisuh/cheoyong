@@ -190,7 +190,7 @@ def _validate_audit(value: Any) -> dict[str, Any]:
 
 
 def load_cases(path: str | Path) -> list[dict[str, Any]]:
-    """Return the validated `cases:` block: [{tool, args, expect}]."""
+    """Return the validated policy cases."""
     raw = _load(Path(path)).get("cases", [])
     if not isinstance(raw, list):
         raise _error("cases", "must be a list")
@@ -198,14 +198,25 @@ def load_cases(path: str | Path) -> list[dict[str, Any]]:
     for i, case in enumerate(raw):
         where = f"cases[{i}]"
         case = _mapping(case, where)
-        _reject_unknown(case, {"tool", "args", "expect"}, where)
+        _reject_unknown(case, {"tool", "args", "expect", "context"}, where)
         if not isinstance(case.get("tool"), str):
             raise _error(f"{where}.tool", "must be a string")
         if not isinstance(case.get("args", {}), dict):
             raise _error(f"{where}.args", "must be a mapping")
         if case.get("expect") not in {"allow", "deny", "escalate"}:
             raise _error(f"{where}.expect", "must be allow, deny or escalate")
-        cases.append({"tool": case["tool"], "args": case.get("args", {}), "expect": case["expect"]})
+        context = _mapping(case.get("context", {}), f"{where}.context")
+        _reject_unknown(context, {"tainted", "session_id"}, f"{where}.context")
+        if "tainted" in context and not isinstance(context["tainted"], bool):
+            raise _error(f"{where}.context.tainted", "must be a boolean")
+        if "session_id" in context and (
+            not isinstance(context["session_id"], str) or not context["session_id"].strip()
+        ):
+            raise _error(f"{where}.context.session_id", "must be a non-empty string")
+        cases.append({
+            "tool": case["tool"], "args": case.get("args", {}),
+            "expect": case["expect"], "context": context,
+        })
     return cases
 
 
@@ -254,6 +265,17 @@ def load_policy_file(
     With `state_dir`, rate-limit windows persist in a file there and are shared
     by processes using the same policy path and rate settings.
     """
+    policies, default, audit, _ = _load_policy(
+        path, state_dir, audit_fallback=audit_fallback, audit_enabled=audit_enabled, clock=clock
+    )
+    return policies, default, audit
+
+
+def _load_policy(
+    path: str | Path, state_dir: str | Path | None = None,
+    *, audit_fallback: str | Path | None = None, audit_enabled: bool = True,
+    clock: Callable[[], float] | None = None,
+) -> tuple[list[Policy], Effect, AuditLog | None, frozenset[str]]:
     data = _load(Path(path))
     _reject_unknown(data, _TOP_KEYS, "")
     if data.get("version") != 1 or type(data.get("version")) is not int:
@@ -377,7 +399,7 @@ def load_policy_file(
         audit = AuditLog(**audit_config) if audit_enabled and audit_config is not None else None
     except OSError as exc:
         raise _error("audit.path", f"cannot open audit log: {exc}") from exc
-    return policies, Effect(data["default"]), audit
+    return policies, Effect(data["default"]), audit, frozenset(map(normalize_name, taint))
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -20,7 +20,7 @@ import yaml
 from . import __version__
 from .engine import Cheoyong
 from .hook import hook_parser
-from .loader import _load, _validate_audit, load_cases, load_policy_file
+from .loader import _load, _load_policy, _validate_audit, load_cases, load_policy_file
 from .policies import _contains, _resolved_path, _root, _url_host
 from .types import Effect, PolicyError, match_arg_key, normalize_name
 
@@ -35,10 +35,14 @@ def _expand_cwd(value: Any, cwd: Path) -> Any:
     return value
 
 
-def _run_cases(policy: Path, cwd: Path) -> int:
+def _run_cases(policy: Path, cwd: Path, baseline: Path | None = None) -> int:
     try:
         cases = load_cases(policy)
-        policies, default, _ = load_policy_file(policy, audit_enabled=False)
+        policies, default, _ = load_policy_file(policy, audit_enabled=False, clock=lambda: 0.0)
+        original = None
+        if baseline is not None:
+            previous, previous_default, _ = load_policy_file(baseline, audit_enabled=False, clock=lambda: 0.0)
+            original = Cheoyong(previous, default=previous_default)
     except (ValueError, PolicyError, RecursionError) as exc:
         print(exc, file=sys.stderr)
         return 1
@@ -47,20 +51,67 @@ def _run_cases(policy: Path, cwd: Path) -> int:
         return 2
     cwd = cwd.absolute()
     wall = Cheoyong(policies, default=default)
-    failed = 0
-    for case in cases:
+    failed = regressions = 0
+    for number, case in enumerate(cases, 1):
         tool_args = _expand_cwd(case["args"], cwd)
-        got = wall.check(
-            case["tool"], tool_args, {"cwd": str(cwd)}, defer_escalation=True
-        ).effect.value
+        context = {"cwd": str(cwd), **case["context"]}
+        got = wall.check(case["tool"], tool_args, context, defer_escalation=True).effect.value
         if got != case["expect"]:
             failed += 1
             print(f"FAIL {case['tool']} {json.dumps(case['args'])}: expected {case['expect']}, got {got}")
+        if original is not None:
+            before = original.check(case["tool"], tool_args, context, defer_escalation=True).effect
+            if before is not Effect.ALLOW and got == "allow":
+                regressions += 1
+                print(f"NEW ALLOW case {number} ({case['tool']}): {before.value} -> allow")
     print(f"{len(cases) - failed}/{len(cases)} cases passed")
-    return 2 if failed else 0
+    return 2 if failed or regressions else 0
 
 
-def _write_settings(path: Path, entry: dict) -> None:
+def _hook_commands(config: dict, event: str) -> Iterator[tuple[dict, dict, list[str]]]:
+    for group in config.get("hooks", {}).get(event, []):
+        for hook in group.get("hooks", []):
+            if hook.get("type") == "command":
+                words = shlex.split(hook["command"])
+                if words and Path(words[0]).name == "cheoyong-hook":
+                    yield group, hook, words
+
+
+def _hook_options(config: dict, event: str, phase: str) -> argparse.Namespace:
+    commands = list(_hook_commands(config, event))
+    if len(commands) != 1:
+        raise ValueError(f"expected one cheoyong-hook command in {event}")
+    group, hook, words = commands[0]
+    if group.get("matcher") not in (None, "", "*") or hook.get("if"):
+        raise ValueError(f"{event} matcher must cover every tool and input")
+    if hook.get("async") or hook.get("asyncRewake"):
+        raise ValueError(f"{event} hook must run synchronously")
+    if hook.get("onFailure") != "block":
+        raise ValueError(f'{event} hook requires onFailure: "block"')
+    executable, *flags = words
+    if shutil.which(executable) is None:
+        raise ValueError(f"hook executable unavailable: {executable}")
+    try:
+        options = hook_parser().parse_args(flags)
+    except SystemExit as exc:
+        raise ValueError(f"invalid {event} cheoyong-hook command options") from exc
+    if options.shadow:
+        raise ValueError(f"{event} is in shadow mode")
+    if options.phase not in (None, phase):
+        raise ValueError(f"{event} has a mismatched --phase")
+    return options
+
+
+def _check_companion(config: dict, pre: argparse.Namespace) -> None:
+    post = _hook_options(config, "PostToolUse", "post")
+    if (
+        Path(pre.policy).resolve() != Path(post.policy).resolve()
+        or Path(pre.state_dir).resolve() != Path(post.state_dir).resolve()
+    ):
+        raise ValueError("PostToolUse must use the same --policy and --state-dir as PreToolUse")
+
+
+def _write_settings(path: Path, entries: dict[str, list[dict]]) -> None:
     if path.is_symlink():
         raise ValueError("settings.json must be a regular file")
     try:
@@ -70,17 +121,23 @@ def _write_settings(path: Path, entry: dict) -> None:
     settings = json.loads(original) if original is not None else {}
     if not isinstance(settings, dict):
         raise ValueError("settings.json must contain a JSON object")
-    pre_tool = settings.setdefault("hooks", {}).setdefault("PreToolUse", [])
-    if not isinstance(pre_tool, list):
-        raise ValueError("PreToolUse must be a list")
-    for group in pre_tool:
-        for hook in group.get("hooks", []):
-            command = hook.get("command")
-            if hook.get("type") == "command" and isinstance(command, str):
-                words = shlex.split(command)
-                if any(Path(word).name == "cheoyong-hook" for word in words):
-                    return
-    pre_tool.append(entry)
+    changed = False
+    settings_hooks = settings.setdefault("hooks", {})
+    for event, groups in entries.items():
+        event_groups = settings_hooks.setdefault(event, [])
+        if not isinstance(event_groups, list):
+            raise ValueError(f"{event} must be a list")
+        if not list(_hook_commands(settings, event)):
+            event_groups.extend(groups)
+            changed = True
+    if "PostToolUse" in entries:
+        pre = _hook_options(settings, "PreToolUse", "pre")
+        intended = hook_parser().parse_args(shlex.split(entries["PreToolUse"][0]["hooks"][0]["command"])[1:])
+        if Path(pre.policy).resolve() != Path(intended.policy).resolve():
+            raise ValueError("existing PreToolUse uses a different policy")
+        _check_companion(settings, pre)
+    if not changed:
+        return
 
     if original is not None:
         backup = path.with_suffix(".json.bak")
@@ -140,16 +197,26 @@ def _init(*, write: bool, observe: bool) -> int:
         {"type": "command", "command": command, "onFailure": "block"}
     ]}
     settings = directory / "settings.json"
+    try:
+        _, _, _, sources = _load_policy(policy, audit_enabled=False)
+    except (OSError, ValueError, PolicyError, RecursionError) as exc:
+        if write:
+            print(f"Cannot update {settings}: {exc}", file=sys.stderr)
+            return 1
+        print(f"Cannot validate {policy}: {exc}", file=sys.stderr)
+        _, _, _, sources = _load_policy(_template(mode), audit_enabled=False)
+    entries = {"PreToolUse": [entry]}
+    if sources:
+        entries["PostToolUse"] = [entry]
     if write:
         try:
-            load_policy_file(policy, audit_enabled=False)
-            _write_settings(settings, entry)
-        except (OSError, ValueError, PolicyError, TypeError, AttributeError, RecursionError) as exc:
+            _write_settings(settings, entries)
+        except (OSError, ValueError, PolicyError, TypeError, AttributeError, KeyError, RecursionError) as exc:
             print(f"Cannot update {settings}: {exc}", file=sys.stderr)
             return 1
     else:
-        print(f"Merge this hook into {settings}", file=sys.stderr)
-        print(json.dumps({"hooks": {"PreToolUse": [entry]}}, indent=2))
+        print(f"Merge this hook configuration into {settings}", file=sys.stderr)
+        print(json.dumps({"hooks": entries}, indent=2))
     return 0
 
 
@@ -159,33 +226,11 @@ def _doctor(cwd: Path) -> int:
         config = json.loads(settings.read_text(encoding="utf-8"))
         if config.get("disableAllHooks"):
             raise ValueError("hooks are disabled")
-        commands = []
-        for group in config.get("hooks", {}).get("PreToolUse", []):
-            for hook in group.get("hooks", []):
-                if hook.get("type") == "command":
-                    words = shlex.split(hook["command"])
-                    if words and Path(words[0]).name == "cheoyong-hook":
-                        commands.append((group, hook, words))
-        if len(commands) != 1:
-            raise ValueError("expected one cheoyong-hook command in PreToolUse")
-        group, hook, words = commands[0]
-        if group.get("matcher") not in (None, "", "*") or hook.get("if"):
-            raise ValueError("PreToolUse matcher must cover every tool and input")
-        if hook.get("async") or hook.get("asyncRewake"):
-            raise ValueError("PreToolUse hook must run synchronously")
-        if hook.get("onFailure") != "block":
-            raise ValueError('PreToolUse hook requires onFailure: "block"')
-        executable, *flags = words
-        if shutil.which(executable) is None:
-            raise ValueError(f"hook executable unavailable: {executable}")
-        try:
-            options = hook_parser().parse_args(flags)
-        except SystemExit as exc:
-            raise ValueError("invalid cheoyong-hook command options") from exc
-        if options.shadow:
-            raise ValueError("PreToolUse is in shadow mode")
+        options = _hook_options(config, "PreToolUse", "pre")
         resolved = Path(options.policy)
-        _, default, _ = load_policy_file(resolved, audit_enabled=False)
+        _, default, _, sources = _load_policy(resolved, audit_enabled=False)
+        if sources:
+            _check_companion(config, options)
     except (OSError, ValueError, PolicyError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         print(f"Cannot check {settings}: {exc}", file=sys.stderr)
         return 1
@@ -243,7 +288,7 @@ def _masked_keys(value: Any) -> Iterator[str]:
 
 def _suggest(path: Path, source: Path | None) -> int:
     """Draft a deny-by-default policy from the allowed calls in an audit log."""
-    seen: dict[str, list[dict]] = {}
+    seen: dict[str, list[tuple[dict, str | None]]] = {}
     try:
         redact = {
             match_arg_key(key)
@@ -262,7 +307,9 @@ def _suggest(path: Path, source: Path | None) -> int:
                     return 1
                 redact.update(_masked_keys(args))
                 if effect == "allow" and tool and not record.get("args_omitted"):
-                    seen.setdefault(tool, []).append(args)
+                    context = record.get("context")
+                    cwd = _root("$cwd", context) if isinstance(context, dict) else None
+                    seen.setdefault(tool, []).append((args, cwd))
     except (OSError, ValueError, PolicyError, RecursionError) as exc:
         print(exc, file=sys.stderr)
         return 1
@@ -273,21 +320,29 @@ def _suggest(path: Path, source: Path | None) -> int:
         print("Cannot draft a policy from ambiguous tool names", file=sys.stderr)
         return 1
     read_path = bundled["Read"]["args"]["file_path"]
-    home = _root(str(Path.home()), {})
+    legacy_roots: set[str] = set()
+    templates = {normalize_name(name): block for name, block in bundled.items()}
     examples: dict[type, Any] = {str: "example", bool: False, int: 0, float: 0.5, list: [], dict: {}}
     for tool, calls in sorted(seen.items()):
         rules: dict[str, dict] = {}
         fixture: dict[str, Any] = {}
-        keys = sorted({key for call in calls for key in call})
+        known_args = templates.get(normalize_name(tool), {}).get("args", {})
+        required = {key for key, rule in known_args.items() if rule.get("required")}
+        keys = sorted({key for call, _ in calls for key in call} | required)
         key_names = {match_arg_key(key) for key in keys}
         if "*" in key_names or len(key_names) != len(keys):
             print(f"Cannot draft a policy for {tool!r} from ambiguous argument names", file=sys.stderr)
             return 1
         approval = not keys
         for key in keys:
-            values = [call[key] for call in calls if key in call]
+            observations = [(call[key], cwd) for call, cwd in calls if key in call]
+            values = [value for value, _ in observations]
+            known = known_args.get(key, {})
             types = {type(value) for value in values}
             rule: dict[str, Any] = {}
+            if not values and "type" in known:
+                rule["type"] = known["type"]
+                fixture[key] = "example"
             if len(types) == 1 and (kind := next(iter(types))) in examples:
                 rule["type"] = kind.__name__
                 fixture[key] = examples[kind]
@@ -295,30 +350,45 @@ def _suggest(path: Path, source: Path | None) -> int:
                 isinstance(v, str) and any(marker in v for marker in ("<redacted>", "[REDACTED]"))
                 for v in values
             )
-            # Resolve directories before testing whether their common root is too broad.
             paths = [
-                _resolved_path(os.path.dirname(os.path.expanduser(v)))
-                for v in values if isinstance(v, str)
+                _resolved_path(os.path.dirname(value)) if isinstance(value, str) and os.path.isabs(value) else None
+                for value in values
             ] if not masked else []
-            known = bundled.get(tool, {}).get("args", {}).get(key, {})
             path_key = "within" in known or match_arg_key(key) in {"file_path", "path"}
-            if path_key or (len(paths) == len(values) and all(paths)):
+            if path_key or (paths and all(paths)):
                 root = "$cwd"
                 if paths and all(paths):
-                    try:
+                    relative = [
+                        os.path.relpath(path, cwd)
+                        for path, (_, cwd) in zip(paths, observations)
+                        if path is not None and cwd is not None and _contains(cwd, path)
+                    ]
+                    if len(relative) == len(paths):
+                        common = os.path.commonpath(relative)
+                        if (
+                            common and common != "." and common == unicodedata.normalize("NFKC", common)
+                            and not re.search(read_path["denies"], common)
+                            and not any(
+                                _contains(outside[5:], common) for outside in known.get("outside", [])
+                                if outside.startswith("$cwd/")
+                            )
+                        ):
+                            root += "/" + common
+                    elif all(cwd is None for _, cwd in observations):
                         candidate = os.path.commonpath([path for path in paths if path is not None])
-                    except ValueError:
-                        candidate = ""
-                    if (
-                        candidate and home is not None and not _contains(candidate, home)
-                        and os.path.dirname(candidate) != candidate
-                        and candidate == unicodedata.normalize("NFKC", candidate)
-                        and not re.search(read_path["denies"], candidate)
-                    ):
-                        root = candidate
+                        home = _root(str(Path.home()), {})
+                        if (
+                            candidate and home is not None and not _contains(candidate, home)
+                            and os.path.dirname(candidate) != candidate
+                            and not re.search(read_path["denies"], candidate)
+                        ):
+                            legacy_roots.add(candidate)
                 outside = list(dict.fromkeys([*read_path["outside"], *known.get("outside", [])]))
                 rule.update(type="str", within=[root], outside=outside, denies=read_path["denies"])
                 fixture[key] = root
+            elif not values and "allow_hosts" in known:
+                rule.update(type="str", allow_hosts=known["allow_hosts"])
+                fixture[key] = f'https://{known["allow_hosts"][0]}/'
             elif not masked and types == {str} and all(hosts := [_url_host(v) for v in values]):
                 allowed_hosts = sorted({host for host in hosts if host is not None})
                 rule.update(allow_hosts=allowed_hosts, schemes=["http", "https"])
@@ -327,11 +397,16 @@ def _suggest(path: Path, source: Path | None) -> int:
                 approval = True
             if masked:
                 approval = True
+            if key in required and (not masked or path_key):
+                rule["required"] = True
             rules[key] = rule
         tools[tool] = {"allow": True, "args": rules}
         if approval:
             tools[tool]["sensitive"] = True
         cases.append({"tool": tool, "args": fixture, "expect": "escalate" if approval else "allow"})
+        for key in rules:
+            if rules[key].get("required"):
+                cases.append({"tool": tool, "args": {k: v for k, v in fixture.items() if k != key}, "expect": "deny"})
         unknown = "unexpected_argument"
         while match_arg_key(unknown) in key_names:
             unknown += "_"
@@ -341,11 +416,28 @@ def _suggest(path: Path, source: Path | None) -> int:
         unseen += "_"
     cases.append({"tool": unseen, "args": {}, "expect": "deny"})
     sys.stdout.write("# Drafted from audit traffic. Review before enforcing.\n")
+    for root in sorted(legacy_roots):
+        print(f"# Observed directory without project context: {json.dumps(root)}")
     sys.stdout.write(yaml.safe_dump(
         {"version": 1, "default": "deny", "audit": {"redact": sorted(redact)}, "tools": tools, "cases": cases},
         sort_keys=False,
     ))
     return 0
+
+
+def _replay_check(
+    wall: Cheoyong, sources: frozenset[str], sessions: set[str],
+    tool: str, args: dict, context: dict,
+) -> tuple[str, str]:
+    raw_session = context.get("session_id")
+    session = raw_session if isinstance(raw_session, str) else ""
+    if sources and not session.strip():
+        return "deny", "session_taint"
+    result = wall.check(tool, args, {**context, "tainted": session in sessions if sources else False},
+                        defer_escalation=True)
+    if result.effect is not Effect.DENY and normalize_name(tool) in sources:
+        sessions.add(session)
+    return result.effect.value, result.policy
 
 
 def _replay(
@@ -357,22 +449,30 @@ def _replay(
     checked = skipped = 0
     number = 0
     try:
-        policies, default, _ = load_policy_file(policy, audit_enabled=False, clock=lambda: now)
+        policies, default, _, sources = _load_policy(policy, audit_enabled=False, clock=lambda: now)
         wall = Cheoyong(policies, default=default)
         original_wall = None
+        original_sources: frozenset[str] = frozenset()
+        sessions: set[str] = set()
+        original_sessions: set[str] = set()
         if baseline is not None:
-            policies, default, _ = load_policy_file(baseline, audit_enabled=False, clock=lambda: now)
+            policies, default, _, original_sources = _load_policy(baseline, audit_enabled=False, clock=lambda: now)
             original_wall = Cheoyong(policies, default=default)
         with audit.open(encoding="utf-8") as file:
             for number, line in enumerate(file, 1):
                 record = json.loads(line)
                 tool, args, context = record["tool"], record["args"], record["context"]
                 original = Effect(record["effect"]).value
+                name = normalize_name(tool) if isinstance(tool, str) else None
                 if tool is None or any(record.get(flag) for flag in (
                     "rewritten", "args_redacted", "args_omitted", "context_redacted"
                 )) or record.get("policy") == "normalization" or any(
                     marker in json.dumps(args) for marker in ("<redacted>", "[REDACTED]")
                 ):
+                    if name in sources or name in original_sources:
+                        print(f"{audit}:{number}: cannot reconstruct taint from a skipped source call (audit line {number})",
+                              file=sys.stderr)
+                        return 1
                     skipped += 1
                     continue
                 if not isinstance(tool, str) or not isinstance(args, dict) or not isinstance(context, dict):
@@ -382,11 +482,11 @@ def _replay(
                     raise ValueError("audit timestamp must include a timezone")
                 now = max(now, timestamp.timestamp())
                 if original_wall is not None:
-                    original = original_wall.check(tool, args, context, defer_escalation=True).effect.value
-                result = wall.check(tool, args, context, defer_escalation=True)
+                    original, _ = _replay_check(original_wall, original_sources, original_sessions, tool, args, context)
+                effect, rule = _replay_check(wall, sources, sessions, tool, args, context)
                 checked += 1
-                if result.effect.value != original and (not new_allows or result.effect is Effect.ALLOW):
-                    change = (tool, result.policy, original, result.effect.value)
+                if effect != original and (not new_allows or effect == "allow"):
+                    change = (tool, rule, original, effect)
                     changes[change] += 1
                     if fail_on_new_allows:
                         examples.setdefault(change, number)
@@ -418,6 +518,7 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("args", help="tool arguments as JSON")
     test = commands.add_parser("test", help="run policy cases")
     test.add_argument("path", type=Path, metavar="POLICY")
+    test.add_argument("--baseline", type=Path, help="also fail if a case becomes allowed compared with this policy")
     doctor = commands.add_parser("doctor", help="check the installed Claude Code hook and run its policy cases")
     for command in (check, test, doctor):
         command.add_argument("--cwd", type=Path, default=Path.cwd(), help="project directory for path rules")
@@ -455,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "suggest":
         return _suggest(args.path, args.from_policy)
     if args.command == "test":
-        return _run_cases(args.path, args.cwd)
+        return _run_cases(args.path, args.cwd, args.baseline)
     try:
         tool_args = json.loads(args.args)
         policies, default, _ = load_policy_file(args.path, audit_enabled=False)

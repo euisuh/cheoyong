@@ -172,13 +172,15 @@ cheoyong check examples/claude-code/policy.yaml Bash '{"command":"git status"}'
 
 A missing or empty `cases:` block exits 2. In case arguments, a string at any depth starting with `$cwd/` (or equal to `$cwd`) is expanded using the test working directory.
 
-Add a `cases:` list of `{tool, args, expect}` (`allow`, `deny` or `escalate`) to the policy file and run `cheoyong test policy.yaml`. It exits 0 when every case matches, 2 on any mismatch, 1 on an invalid policy. Use it in CI to review policy edits.
+Add a `cases:` list of `{tool, args, expect}` (`allow`, `deny` or `escalate`) to the policy file and run `cheoyong test policy.yaml`. It exits 0 when every case matches, 2 on any mismatch, 1 on an invalid policy. Use it in CI to review policy edits. A case can set `context: {tainted: true, session_id: example}`. Cases run in order with shared, fresh rate-limit state and a fixed clock, so repeating a session ID tests its quota.
+
+Run `cheoyong test candidate.yaml --baseline current.yaml` to also fail when a candidate case changes from deny or escalate to allow. The output identifies the candidate case by number and tool. Commit cases for important denial and approval boundaries so this check can run without private audit logs.
 
 ## Adoption
 
 1. **Observe.** Run `cheoyong init --observe --write` on a fresh setup. This installs the [observation policy](examples/claude-code/observe.yaml), which allows tool attempts under Cheoyong while Claude Code still applies its own permissions. If a Cheoyong hook already exists, run `cheoyong init --observe` and replace its hook entry manually. The log at `~/.claude/cheoyong-audit.jsonl` can still contain sensitive arguments. Keep it private.
-2. **Suggest.** Run `cheoyong suggest ~/.claude/cheoyong-audit.jsonl > candidate.yaml`. The draft lists exact observed argument names and infers types, path roots, and URL hosts. It scopes broad path roots to `$cwd`, adds protected-path rules, and requires approval when an input is redacted or lacks a path or host restriction. It generates synthetic cases for expected decisions and unexpected arguments. The draft preserves bundled observation redactions and keys masked in the log. With a custom observation policy, pass `--from-policy PATH` to preserve its redaction list. Review the inferred roots, hosts, and argument rules.
-3. **Test.** Run `cheoyong test candidate.yaml`. Then run `cheoyong replay candidate.yaml ~/.claude/cheoyong-audit.jsonl` to see changed decisions grouped by tool and candidate rule. Replay uses recorded timestamps, the current filesystem, and fresh in-memory windows. It skips redacted context and redacted, rewritten, or omitted inputs, so omitted calls can change rate-limit results. It compares hook decisions without executing tools or simulating approval.
+2. **Suggest.** Run `cheoyong suggest ~/.claude/cheoyong-audit.jsonl > candidate.yaml`. The draft lists exact observed argument names and infers types, path roots, and URL hosts. It infers path roots relative to the recorded project directory, falls back to `$cwd` when project context is unavailable, and adds protected-path rules. It preserves required fields for automatically allowed calls and requires approval when an input is redacted or lacks a path or host restriction. It generates synthetic cases for expected decisions and unexpected arguments. The draft preserves bundled observation redactions and keys masked in the log. With a custom observation policy, pass `--from-policy PATH` to preserve its redaction list. Review the inferred roots, hosts, and argument rules.
+3. **Test.** Run `cheoyong test candidate.yaml`. Then run `cheoyong replay candidate.yaml ~/.claude/cheoyong-audit.jsonl` to see changed decisions grouped by tool and candidate rule. Replay uses recorded timestamps, the current filesystem, and fresh in-memory windows. It skips redacted context and redacted, rewritten, or omitted inputs, so omitted calls can change rate-limit results. It compares hook decisions without executing tools or simulating approval. Each replayed policy starts with clean sessions and reconstructs its own taint from permitted source attempts. Start the log at the beginning of each session. Replay exits 1 if it must skip a source call whose decision it needs to reconstruct.
    To test a candidate on live traffic first, point the hook at it with `--shadow`. Decisions are audited, and would-be denials and hook errors print to stderr without blocking the call.
 4. **Enforce.** Update the installed hook's `--policy` to the absolute path of the tested candidate and keep Claude Code's own permissions enabled.
 
@@ -245,9 +247,11 @@ tools:
   Write: {allow: true, when_tainted: deny}
 ```
 
-Add a PostToolUse hook running `cheoyong-hook --policy PATH --phase post` so sources mark the session; the PreToolUse hook then sets `context.tainted`. Taint is per `session_id`, stored in `<state-dir>/taint.json`, and never clears. Library callers pass `context={"tainted": True}`. A source that fails before PostToolUse runs does not taint.
+Register the same command for PreToolUse and PostToolUse. Cheoyong uses the event's `hook_event_name` and rejects a conflicting legacy `--phase` flag. `cheoyong init` includes both hooks when the policy declares sources.
 
-`cheoyong doctor` checks the user settings for a synchronous PreToolUse hook that covers every tool and input, runs with shadow mode off, and blocks on hook failure. It prints the policy default and then runs the policy cases.
+With sources configured, hook events need a non-empty `session_id`. PreToolUse marks the session before returning allow or ask for a source, even if Claude Code later declines the call or its result is too large for PostToolUse. Taint persists per session in `<state-dir>/taint.json`. Library callers set `context={"tainted": True}`.
+
+`cheoyong doctor` checks the user settings for a synchronous PreToolUse hook that covers every tool and input, runs with shadow mode off, and blocks on hook failure. For taint policies it also requires one synchronous PostToolUse companion with the same policy and state directory. It prints the policy default and runs the policy cases.
 
 The example enables `onFailure: "block"` to deny calls if the hook cannot start, times out, or fails. With `--rewrite-input`, the hook leaves ordinary Claude Code permissions in effect and sends rewritten input with any required `ask` decision. In auto mode, Claude Code may ask the model to resubmit a rewritten call. [Hook reference](https://code.claude.com/docs/en/hooks#pretooluse-decision-control)
 
@@ -258,21 +262,21 @@ The [example policy](examples/claude-code/policy.yaml) scopes Read, Grep, Glob, 
 Running it on sample events:
 
 ```text
-$ echo '{"tool_name":"Bash","tool_input":{"command":"git status","description":"Show status"}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
+$ echo '{"hook_event_name":"PreToolUse","session_id":"example","tool_name":"Bash","tool_input":{"command":"git status","description":"Show status"}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
 exit=0
-$ echo '{"tool_name":"Bash","tool_input":{"command":"rm -rf ~/"}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
+$ echo '{"hook_event_name":"PreToolUse","session_id":"example","tool_name":"Bash","tool_input":{"command":"rm -rf ~/"}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
 cheoyong: denied by arg_rules:bash.command: denies violation for argument value
 exit=2
-$ echo '{"tool_name":"Bash","tool_input":{"command":"ls","dangerouslyDisableSandbox":true}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
+$ echo '{"hook_event_name":"PreToolUse","session_id":"example","tool_name":"Bash","tool_input":{"command":"ls","dangerouslyDisableSandbox":true}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
 cheoyong: denied by arg_rules:bash.dangerouslydisablesandbox: unexpected argument violation for argument value
 exit=2
-$ echo '{"tool_name":"Write","tool_input":{"file_path":"/home/you/src/../.bashrc","content":"x"}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
+$ echo '{"hook_event_name":"PreToolUse","session_id":"example","tool_name":"Write","tool_input":{"file_path":"/home/you/src/../.bashrc","content":"x"}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
 cheoyong: denied by arg_rules:write.file_path: within violation for argument value
 exit=2
-$ echo '{"tool_name":"mcp__gmail__send","tool_input":{}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
+$ echo '{"hook_event_name":"PreToolUse","session_id":"example","tool_name":"mcp__gmail__send","tool_input":{}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
 cheoyong: denied by default: default
 exit=2
-$ echo '{"tool_name":"Task","tool_input":{"prompt":"x"}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
+$ echo '{"hook_event_name":"PreToolUse","session_id":"example","tool_name":"Task","tool_input":{"prompt":"x"}}' | cheoyong-hook --policy examples/claude-code/policy.yaml
 {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": "cheoyong: tool 'Task' requires approval"}}
 exit=0
 ```

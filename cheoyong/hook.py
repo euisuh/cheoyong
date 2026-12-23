@@ -14,7 +14,7 @@ from pathlib import Path
 import sys
 
 from .engine import Cheoyong
-from .loader import load_policy_file, taint_sources
+from .loader import _load_policy
 from .policies import TaintStore
 from .types import normalize_name
 from .types import Effect, PolicyError
@@ -37,9 +37,7 @@ def hook_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--phase",
         choices=("pre", "post"),
-        default="pre",
-        help="pre (PreToolUse, default) decides; post (PostToolUse) marks the session tainted "
-        "after a taint.sources tool ran",
+        help="assert the event phase (normally derived from hook_event_name)",
     )
     parser.add_argument("--audit", type=Path, help="fallback JSONL path when the policy has no audit.path")
     parser.add_argument("--rewrite-input", action="store_true", help="return rewritten inputs to Claude Code")
@@ -72,17 +70,28 @@ def main(argv: list[str] | None = None) -> int:
             if field not in event:
                 print(f"{error_prefix}: KeyError: {field!r}", file=sys.stderr)
                 return error_status
+        phase = event.get("hook_event_name")
+        if phase not in ("PreToolUse", "PostToolUse") or (
+            args.phase is not None and phase != {"pre": "PreToolUse", "post": "PostToolUse"}[args.phase]
+        ):
+            print(f"{error_prefix}: missing, unsupported, or mismatched hook event phase", file=sys.stderr)
+            return error_status
+        post = phase == "PostToolUse"
         session = event.get("session_id")
+        session_key = session if isinstance(session, str) else ""
         taint = TaintStore(args.state_dir)
-        if args.phase == "post":
-            if isinstance(session, str) and normalize_name(event["tool_name"]) in taint_sources(args.policy):
-                taint.mark(session)
-            return 0
         try:
-            policies, default, audit = load_policy_file(
-                args.policy, state_dir=args.state_dir, audit_fallback=args.audit
+            policies, default, audit, sources = _load_policy(
+                args.policy, state_dir=args.state_dir, audit_fallback=args.audit, audit_enabled=not post
             )
-            tainted = bool(taint_sources(args.policy)) and isinstance(session, str) and taint.is_tainted(session)
+            if sources and not session_key.strip():
+                raise ValueError("taint requires a non-empty session_id")
+            source = bool(sources) and normalize_name(event["tool_name"]) in sources
+            if post:
+                if source:
+                    taint.mark(session_key)
+                return 0
+            tainted = bool(sources) and taint.is_tainted(session_key)
         except (PolicyError, ValueError, OSError) as exc:
             print(f"{error_prefix}: policy error: {exc}", file=sys.stderr)
             return error_status
@@ -95,6 +104,9 @@ def main(argv: list[str] | None = None) -> int:
             allow_rewrite=args.rewrite_input,
             defer_escalation=True,
         )
+        # Reserve taint before returning permission, even if the result hook never runs.
+        if source and (args.shadow or decision.effect is not Effect.DENY):
+            taint.mark(session_key)
     except json.JSONDecodeError as exc:
         print(f"{error_prefix}: JSONDecodeError: malformed JSON at line {exc.lineno}, column {exc.colno}",
               file=sys.stderr)
