@@ -341,3 +341,55 @@ def test_source_taints_before_oversized_post_event(monkeypatch, capsys, tmp_path
     monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="git status")))
     assert main(flags) == 2
     assert "when_tainted:bash" in capsys.readouterr().err
+
+
+@pytest.fixture
+def subagent_hook_context():
+    # Claude Code shares the session ID and identifies the subagent separately.
+    return {
+        "session_id": "s",
+        "agent_id": "a1b2c3",
+        "agent_type": "Explore",
+        "transcript_path": "/home/fixture/.claude/projects/fixture/s.jsonl",
+    }
+
+
+@pytest.mark.parametrize("source_is_child", [False, True])
+def test_mcp_source_shares_taint_between_parent_and_subagent(
+    monkeypatch, capsys, tmp_path, subagent_hook_context, source_is_child,
+):
+    policy = tmp_path / "p.yaml"
+    policy.write_text(
+        "version: 1\ndefault: allow\ntaint: {sources: ['mcp__docs__*']}\n"
+        "tools: {'mcp__files__*': {when_tainted: deny}}\n"
+    )
+    flags = ["--policy", str(policy), "--state-dir", str(tmp_path)]
+    source = json.loads(event("mcp__docs__read"))
+    outbound = json.loads(event("mcp__files__write"))
+    (source if source_is_child else outbound).update(subagent_hook_context)
+
+    def go(payload):
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+        return main(flags)
+
+    assert go(outbound) == 0
+    assert go(source) == 0
+    assert go(outbound) == 2
+    assert "when_tainted:mcp__files__*" in capsys.readouterr().err
+
+
+def test_hook_rejects_malformed_persisted_taint(monkeypatch, capsys, tmp_path):
+    policy = tmp_path / "p.yaml"
+    policy.write_text(TAINT_POLICY)
+    (tmp_path / "taint.json").write_text(json.dumps({"s": "true"}))
+    monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="git status")))
+    assert main(["--policy", str(policy), "--state-dir", str(tmp_path)]) == 2
+    assert "malformed taint state" in capsys.readouterr().err
+
+
+def test_example_web_search_taints_before_next_call(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("CHEOYONG_STATE_DIR", str(tmp_path))
+    assert run(monkeypatch, capsys, event("WebSearch", query="Python documentation")) == (0, "", "")
+    code, out, _ = run(monkeypatch, capsys, event("WebFetch", url="https://docs.python.org/"))
+    assert code == 0
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"

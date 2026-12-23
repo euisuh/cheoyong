@@ -135,6 +135,8 @@ sensitive:submit_order
 
 The loader rejects unknown or duplicate keys and tool or argument names that collide after normalization. At `tools."*"`, only `args` is supported.
 
+`allow_hosts` requires explicit mailboxes in `to`, `cc`, `bcc`, `recipient`, and `recipients` fields. Applicable `denies` patterns also check the resolved destination of arguments governed by `within` or `outside`, including global patterns.
+
 `within` and `outside` accept absolute roots, home-relative roots such as `~/.ssh`, and `$cwd` or `$cwd/subdirectory`. The hook supplies `cwd` from the event. Library callers provide an absolute working directory in context. `matches` expands `$cwd` as a regex-escaped, resolved path. Rules using `$cwd` deny when context is missing or invalid.
 
 ## Decision flow
@@ -142,11 +144,11 @@ The loader rejects unknown or duplicate keys and tool or argument names that col
 For each `check(tool, args, context)`:
 
 1. The engine validates and bounds arguments before copying. Allowlist entries match exact tool names. Other tool rules use NFKC and case-folding. Argument keys use the same normalization plus Cyrillic `о` → `o`. Two keys that collide after normalization deny. Values must be JSON-shaped (`str int float bool None list dict` with string keys), bounded to 20 levels of nesting, 10,000 strings, 10,000 keys per object, 50,000 nodes, and 4 MiB of UTF-8 text; otherwise deny.
-2. Policies run in list order. A policy file builds them as: global `"*"` argument rules, allowlist, denylist, per-tool argument rules, rate limits, sensitive-tool escalation.
+2. Policies run in list order. A policy file builds them as: global `"*"` argument rules, allowlist, denylist, per-tool argument rules, rate limits, sensitive-tool escalation, then taint restrictions.
 3. The first `deny` stops evaluation. An `allow` with rewritten args (redaction) passes the new args to later policies. The final args must pass all argument rules before approval or commitment. Any exception raised by a policy is a deny.
 4. If any policy escalated and nothing denied, the `escalate` callback decides. It must return exactly `True`; anything else, or an exception, is a deny. The default callback denies. The callback runs outside the rate-limit lock. After approval, quota is checked again before commitment.
 5. If no policy decided, `default` applies.
-6. Rate limits record allows and deferred prompts. If the audit append fails after quota is committed, the call returns a denial and the quota stays consumed.
+6. Rate limits record allows and deferred prompts, including prompts the user declines. If the audit append fails after quota is committed, the call returns a denial and the quota stays consumed.
 7. If `audit` is configured, one JSON Lines record is written per check, allowed or not, with configured `audit.redact` keys masked in arguments and context, and values matched by applicable `denies` rules masked in arguments. Exceptions log their class without the exception message. Records mark rewritten or omitted inputs so replay can skip them. Without `audit.path` records stay in memory (`wall.audit.records`). Relative paths resolve beside the policy file. New log files get mode `0600` on POSIX. Audit files can contain sensitive arguments, so keep them outside project directories.
 
 Execute with `decision.args`, not the original dict, so redactions take effect. `wall.call(tool, args, fn)` does that and raises `ToolCallBlocked` on anything but `allow`.
@@ -176,10 +178,16 @@ Add a `cases:` list of `{tool, args, expect}` (`allow`, `deny` or `escalate`) to
 
 Run `cheoyong test candidate.yaml --baseline current.yaml` to also fail when a candidate case changes from deny or escalate to allow. The output identifies the candidate case by number and tool. Commit cases for important denial and approval boundaries so this check can run without private audit logs.
 
+Use `--cases` to score a policy against an independent suite. The [Claude Code conformance suite](examples/conformance/claude-code.yaml) covers normal calls and decisions after taint with synthetic inputs. It runs offline without executing tools. Combine `--cases` with `--baseline current.yaml` to detect newly allowed calls on the same inputs.
+
+```sh
+cheoyong test examples/claude-code/policy.yaml --cases examples/conformance/claude-code.yaml
+```
+
 ## Adoption
 
 1. **Observe.** Run `cheoyong init --observe --write` on a fresh setup. This installs the [observation policy](examples/claude-code/observe.yaml), which allows tool attempts under Cheoyong while Claude Code still applies its own permissions. If a Cheoyong hook already exists, run `cheoyong init --observe` and replace its hook entry manually. The log at `~/.claude/cheoyong-audit.jsonl` can still contain sensitive arguments. Keep it private.
-2. **Suggest.** Run `cheoyong suggest ~/.claude/cheoyong-audit.jsonl > candidate.yaml`. The draft lists exact observed argument names and infers types, path roots, and URL hosts. It infers path roots relative to the recorded project directory, falls back to `$cwd` when project context is unavailable, and adds protected-path rules. It preserves required fields for automatically allowed calls and requires approval when an input is redacted or lacks a path or host restriction. It generates synthetic cases for expected decisions and unexpected arguments. The draft preserves bundled observation redactions and keys masked in the log. With a custom observation policy, pass `--from-policy PATH` to preserve its redaction list. Review the inferred roots, hosts, and argument rules.
+2. **Suggest.** Run `cheoyong suggest ~/.claude/cheoyong-audit.jsonl > candidate.yaml`. The draft lists exact observed argument names and infers types, path roots, and URL hosts. It infers path roots relative to the recorded project directory, falls back to `$cwd` when project context is unavailable, and adds protected-path rules. It preserves required fields for automatically allowed calls, requires inferred path arguments on MCP tools, and requires approval when an input is redacted or lacks a path or host restriction. It generates synthetic cases for expected decisions and unexpected arguments. The draft preserves bundled observation redactions and keys masked in the log. With a custom observation policy, pass `--from-policy PATH` to preserve its redaction list. Review the inferred roots, hosts, and argument rules.
 3. **Test.** Run `cheoyong test candidate.yaml`. Then run `cheoyong replay candidate.yaml ~/.claude/cheoyong-audit.jsonl` to see changed decisions grouped by tool and candidate rule. Replay uses recorded timestamps, the current filesystem, and fresh in-memory windows. It skips redacted context and redacted, rewritten, or omitted inputs, so omitted calls can change rate-limit results. It compares hook decisions without executing tools or simulating approval. Each replayed policy starts with clean sessions and reconstructs its own taint from permitted source attempts. Start the log at the beginning of each session. Replay exits 1 if it must skip a source call whose decision it needs to reconstruct.
    To test a candidate on live traffic first, point the hook at it with `--shadow`. Decisions are audited, and would-be denials and hook errors print to stderr without blocking the call.
 4. **Enforce.** Update the installed hook's `--policy` to the absolute path of the tested candidate and keep Claude Code's own permissions enabled.
@@ -241,15 +249,18 @@ Block or prompt on outbound tools after the session read untrusted content, whic
 
 ```yaml
 taint:
-  sources: [WebFetch]      # using any of these marks the session
+  sources: [WebFetch, WebSearch, "mcp__github__*"]
 tools:
   Bash: {allow: true, when_tainted: ask}
-  Write: {allow: true, when_tainted: deny}
+  Write: {allow: true, when_tainted: ask}
+  "mcp__mail__*": {when_tainted: deny}
 ```
 
-Register the same command for PreToolUse and PostToolUse. Cheoyong uses the event's `hook_event_name` and rejects a conflicting legacy `--phase` flag. `cheoyong init` includes both hooks when the policy declares sources.
+Source names and `when_tainted` keys accept case-normalized shell globs. Bare `*` is reserved for global argument rules. A glob tool block sets only `when_tainted`. Configure allow and argument rules on exact names. Taint prompts only apply to calls otherwise allowed or already awaiting approval.
 
-With sources configured, hook events need a non-empty `session_id`. PreToolUse marks the session before returning allow or ask for a source, even if Claude Code later declines the call or its result is too large for PostToolUse. Taint persists per session in `<state-dir>/taint.json`. Library callers set `context={"tainted": True}`.
+The shipped policy uses WebFetch and WebSearch as sources and prompts for Bash, Write, Edit, WebFetch, and WebSearch once tainted. Register the same command for PreToolUse and PostToolUse. Cheoyong uses the event's `hook_event_name` and rejects a conflicting legacy `--phase` flag. `cheoyong init` includes both hooks when the policy declares sources.
+
+With sources configured, hook events need a non-empty `session_id`. PreToolUse marks the session before returning allow or ask for a source, even if Claude Code later declines the call or its result is too large for PostToolUse. Taint persists by session ID in `<state-dir>/taint.json`. Claude Code subagent tool events use the same session ID and carry a separate `agent_id`, so reads and restrictions apply across both. Malformed persisted flags block evaluation. Library callers set `context={"tainted": True}`.
 
 `cheoyong doctor` checks the user settings for a synchronous PreToolUse hook that covers every tool and input, runs with shadow mode off, and blocks on hook failure. For taint policies it also requires one synchronous PostToolUse companion with the same policy and state directory. It prints the policy default and runs the policy cases.
 

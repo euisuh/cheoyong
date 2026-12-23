@@ -136,6 +136,7 @@ class Cheoyong:
                 decided: Decision | None = None
                 rewrite: Decision | None = None
                 escalation: Decision | None = None
+                taint_ask: Decision | None = None
 
                 for policy in self.policies:
                     try:
@@ -150,8 +151,11 @@ class Cheoyong:
                             decided = result
                             break
                         if result.effect is Effect.ESCALATE:
-                            escalation = result
-                            escalated = True
+                            if result.policy.startswith("when_tainted:"):
+                                taint_ask = result
+                            else:
+                                escalation = result
+                                escalated = True
                         elif result.rewrite_only:
                             rewrite = result
                         else:
@@ -186,6 +190,11 @@ class Cheoyong:
                             rewrite.policy if rewrite else "rewrite", call.args,
                         )
                         return decision
+                if taint_ask is not None and (
+                    escalation is not None or decided is not None or self.default is Effect.ALLOW
+                ):
+                    escalation = taint_ask
+                    escalated = True
                 if escalation is not None:
                     escalation = replace(escalation, args=call.args)
                     decision = escalation

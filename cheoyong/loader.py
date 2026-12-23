@@ -167,14 +167,14 @@ def _validate_taint(data: dict[str, Any]) -> list[str]:
     _reject_unknown(block, {"sources"}, "taint")
     sources = block.get("sources")
     if not isinstance(sources, list) or not sources or any(
-        not isinstance(name, str) or not name or normalize_name(name) == "*" for name in sources
+        not isinstance(name, str) or not name.strip() or normalize_name(name) == "*" for name in sources
     ):
-        raise _error("taint.sources", "must be a non-empty list of tool names")
+        raise _error("taint.sources", "must be a non-empty list of tool names or patterns excluding bare *")
     return sources
 
 
 def taint_sources(path: str | Path) -> frozenset[str]:
-    """Normalized names of tools whose use taints the session."""
+    """Normalized tool names and patterns whose use taints the session."""
     return frozenset(normalize_name(name) for name in _validate_taint(_load(Path(path))))
 
 
@@ -306,8 +306,13 @@ def _load_policy(
             raise _error(f"tools.{name}.allow", "must be a boolean")
         if "sensitive" in block and not isinstance(block["sensitive"], bool):
             raise _error(f"tools.{name}.sensitive", "must be a boolean")
-        if "when_tainted" in block and block["when_tainted"] not in {"deny", "ask"}:
-            raise _error(f"tools.{name}.when_tainted", "must be 'deny' or 'ask'")
+        if "when_tainted" in block:
+            if block["when_tainted"] not in ("deny", "ask"):
+                raise _error(f"tools.{name}.when_tainted", "must be 'deny' or 'ask'")
+            if not key.strip():
+                raise _error(f"tools.{name}", "taint tool name must be non-empty")
+            if any(char in key for char in "*?["):
+                _reject_unknown(block, {"when_tainted"}, f"tools.{name}")
         item = dict(block)
         if "args" in block:
             item["args"] = _validate_args(block["args"], f"tools.{name}.args")
@@ -322,9 +327,10 @@ def _load_policy(
         raise _error("taint.sources", "required when a tool sets when_tainted")
     audit_config = _validate_audit(data["audit"]) if "audit" in data else None
     policies: list[Policy] = []
+    all_args = {name: block["args"] for name, block in validated.items() if "args" in block}
     global_args = validated.get("*", {}).get("args")
     if global_args:
-        policies.append(_named(arg_rules({"*": global_args}), "arg_rules:*"))
+        policies.append(_named(arg_rules({"*": global_args}, path_rules=all_args), "arg_rules:*"))
 
     allowed = [
         name
@@ -352,7 +358,7 @@ def _load_policy(
     }
     if specific_args:
         policies.append(
-            _named(arg_rules(specific_args), f"arg_rules:{','.join(specific_args)}")
+            _named(arg_rules(specific_args, path_rules=all_args), f"arg_rules:{','.join(specific_args)}")
         )
 
     store = FileWindowStore(state_dir) if state_dir is not None else None

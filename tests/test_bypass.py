@@ -63,23 +63,23 @@ def test_non_json_argument_values_deny(value) -> None:
 
 
 @pytest.mark.parametrize(
-    ("rule", "value"),
+    ("arg", "rule", "value"),
     [
-        pytest.param({"allow_hosts": [".example.com"]}, "http://evil.com\\.example.com/", id="backslash-url"),
-        pytest.param({"allow_hosts": ["example.com"]}, "http://evil.com\\@example.com/", id="backslash-userinfo"),
-        pytest.param({"allow_hosts": [".example.com"]}, "a@evil.com;x.example.com", id="semicolon-email"),
-        pytest.param({"allow_hosts": ["example.com"]}, "a@example.com>", id="angle-bracket"),
-        pytest.param({"type": "list", "allow_hosts": [".example.com"]}, ["a@evil.com,b@x.example.com"], id="comma-in-list-item"),
+        pytest.param("url", {"allow_hosts": [".example.com"]}, "http://evil.com\\.example.com/", id="backslash-url"),
+        pytest.param("url", {"allow_hosts": ["example.com"]}, "http://evil.com\\@example.com/", id="backslash-userinfo"),
+        pytest.param("to", {"allow_hosts": [".example.com"]}, "a@evil.com;x.example.com", id="semicolon-email"),
+        pytest.param("to", {"allow_hosts": ["example.com"]}, "a@example.com>", id="angle-bracket"),
+        pytest.param("to", {"type": "list", "allow_hosts": [".example.com"]}, ["a@evil.com,b@x.example.com"], id="comma-in-list-item"),
     ],
 )
-def test_allow_hosts_rejects_non_hostname_characters(rule, value) -> None:
-    assert check({"t": {"to": rule}}, "t", {"to": value}).effect is Effect.DENY
+def test_allow_hosts_rejects_non_hostname_characters(arg, rule, value) -> None:
+    assert check({"t": {arg: rule}}, "t", {arg: value}).effect is Effect.DENY
 
 
 def test_allow_hosts_still_accepts_plain_and_idn_hosts() -> None:
-    rule = {"t": {"to": {"allow_hosts": [".example.com", "bücher.de"]}}}
-    assert check(rule, "t", {"to": "https://api.example.com:443/x?y=1"}).effect is Effect.ALLOW
-    assert check(rule, "t", {"to": "a@bücher.de"}).effect is Effect.ALLOW
+    hosts = {"allow_hosts": [".example.com", "bücher.de"]}
+    assert check({"t": {"url": hosts}}, "t", {"url": "https://api.example.com:443/x?y=1"}).effect is Effect.ALLOW
+    assert check({"t": {"to": hosts}}, "t", {"to": "a@bücher.de"}).effect is Effect.ALLOW
 
 
 @pytest.mark.parametrize(

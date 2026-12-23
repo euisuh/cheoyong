@@ -297,3 +297,22 @@ def test_explicit_empty_argument_rules_allow_only_empty_args(tmp_path):
     assert wall.check("ping", {}).effect is Effect.ALLOW
     assert wall.check("ping", {"extra": 1}).effect is Effect.DENY
     assert wall.check("pong", {"extra": 1}).effect is Effect.ALLOW
+
+
+def test_taint_patterns_are_normalized_and_only_restrict_tools(tmp_path):
+    data = {
+        **BASE,
+        "taint": {"sources": ["MCP__Docs__*"]},
+        "tools": {
+            "mcp__docs__*": {"when_tainted": "ask"},
+            "mcp__docs__read": {"allow": True},
+        },
+    }
+    policy = tmp_path / "taint.yaml"
+    policy.write_text(json.dumps(data))
+    wall = Cheoyong.from_file(str(policy))
+    context = {"tainted": True}
+    assert wall.check("mcp__docs__read", {}, context, defer_escalation=True).effect is Effect.ESCALATE
+    assert wall.check("mcp__docs__other", {}, context, defer_escalation=True).effect is Effect.DENY
+    assert_rejected(tmp_path, {**data, "taint": {"sources": ["*"]}}, "taint.sources")
+    assert_rejected(tmp_path, {**data, "tools": {"*": {"when_tainted": "ask"}}}, "tools.*")

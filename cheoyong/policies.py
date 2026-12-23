@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
+from fnmatch import fnmatchcase
 import json
 import math
 import os
@@ -69,12 +70,17 @@ def sensitive(tools: Iterable[str]) -> Policy:
     return policy
 
 
+def is_taint_source(tool: str, sources: Iterable[str]) -> bool:
+    name = normalize_name(tool)
+    return any(fnmatchcase(name, pattern) for pattern in sources)
+
+
 def when_tainted(tool: str, effect: Effect) -> Policy:
     """Deny or escalate `tool` once the call context says the session is tainted."""
     norm_tool = normalize_name(tool)
 
     def policy(call: ToolCall) -> Decision | None:
-        if call.norm_tool == norm_tool and call.context.get("tainted") is True:
+        if fnmatchcase(call.norm_tool, norm_tool) and call.context.get("tainted") is True:
             return Decision(
                 effect,
                 f"tool {call.tool!r} not allowed after untrusted content was read",
@@ -97,7 +103,7 @@ class TaintStore:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or any(type(flag) is not bool for flag in data.values()):
             raise ValueError(f"{self.path}: malformed taint state")
         return data
 
@@ -329,7 +335,9 @@ _HOSTNAME = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*")
 
 
 _HTTP_SCHEMES = ("http", "https")
-_MAILBOX_LOCAL = re.compile(r"[a-zA-Z0-9.!#$%&'*+=?^_`{|}~-]+")
+MAILBOX_ARGS = frozenset({"to", "cc", "bcc", "recipient", "recipients"})
+_MAILBOX_ATOM = r"[a-zA-Z0-9!#$%&'*+=?^_`{|}~-]+"
+_MAILBOX_LOCAL = re.compile(rf"{_MAILBOX_ATOM}(\.{_MAILBOX_ATOM})*")
 
 
 def _hostname(value: str) -> str | None:
@@ -431,7 +439,7 @@ def _outside_root_contains(root: str, path: str) -> bool:
         path = parent
 
 
-def arg_rules(rules: dict) -> Policy:
+def arg_rules(rules: dict, *, path_rules: dict | None = None) -> Policy:
     """Validate normalized args; global rules run before tool-specific rules."""
     prepared: dict[str, dict[str, dict[str, Any]]] = {}
     names: dict[str, set[str]] = {}
@@ -455,6 +463,19 @@ def arg_rules(rules: dict) -> Policy:
                 if key in item:
                     item[key] = tuple(item[key])
             prepared[tool][arg] = item
+
+    path_args = {
+        normalize_name(tool): {
+            match_arg_key(arg) for arg, rule in args.items() if "within" in rule or "outside" in rule
+        }
+        for tool, args in (rules if path_rules is None else path_rules).items()
+    }
+
+    def resolves_path(tool: str, arg: str) -> bool:
+        return any(
+            arg in keys or "*" in keys
+            for keys in (path_args.get("*", set()), path_args.get(tool, set()))
+        )
 
     def violation(call: ToolCall, arg: str, name: str) -> Decision:
         return Decision(
@@ -514,8 +535,7 @@ def arg_rules(rules: dict) -> Policy:
                 pattern.search(item) is None for item in strings
             ):
                 return violation(call, arg, "matches")
-        path_rule = "within" in constraint or "outside" in constraint
-        if path_rule and "denies" in constraint:
+        if "denies" in constraint and resolves_path(call.norm_tool, arg):
             resolved = _resolved_path(value)
             if resolved is not None and constraint["denies"].search(resolved):
                 return violation(call, arg, "denies")
@@ -540,7 +560,9 @@ def arg_rules(rules: dict) -> Policy:
             for item in values:
                 if "," in item:
                     return violation(call, arg, "allow_hosts")
-                if "schemes" in constraint or arg in {"url", "urls"} or "://" in item:
+                if arg in MAILBOX_ARGS:
+                    host = _email_host(item)
+                elif "schemes" in constraint or arg in {"url", "urls"} or "://" in item:
                     host = _url_host(item, constraint.get("schemes", _HTTP_SCHEMES))
                 elif "@" in item:
                     host = _email_host(item)
@@ -656,7 +678,7 @@ def arg_rules(rules: dict) -> Policy:
             patterns = [rule["denies"] for rule in constraints]
             if matches(key, patterns):
                 continue
-            if any("within" in rule or "outside" in rule for rule in constraints):
+            if patterns and resolves_path(normalize_name(tool), match_arg_key(key)):
                 resolved = _resolved_path(value)
                 if resolved is not None and matches(resolved, patterns):
                     result[key] = "[REDACTED]"

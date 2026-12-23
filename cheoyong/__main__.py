@@ -21,7 +21,7 @@ from . import __version__
 from .engine import Cheoyong
 from .hook import hook_parser
 from .loader import _load, _load_policy, _validate_audit, load_cases, load_policy_file
-from .policies import _contains, _resolved_path, _root, _url_host
+from .policies import MAILBOX_ARGS, _contains, _resolved_path, _root, _url_host, is_taint_source
 from .types import Effect, PolicyError, match_arg_key, normalize_name
 
 
@@ -35,9 +35,11 @@ def _expand_cwd(value: Any, cwd: Path) -> Any:
     return value
 
 
-def _run_cases(policy: Path, cwd: Path, baseline: Path | None = None) -> int:
+def _run_cases(
+    policy: Path, cwd: Path, baseline: Path | None = None, cases_path: Path | None = None,
+) -> int:
     try:
-        cases = load_cases(policy)
+        cases = load_cases(cases_path or policy)
         policies, default, _ = load_policy_file(policy, audit_enabled=False, clock=lambda: 0.0)
         original = None
         if baseline is not None:
@@ -389,7 +391,10 @@ def _suggest(path: Path, source: Path | None) -> int:
             elif not values and "allow_hosts" in known:
                 rule.update(type="str", allow_hosts=known["allow_hosts"])
                 fixture[key] = f'https://{known["allow_hosts"][0]}/'
-            elif not masked and types == {str} and all(hosts := [_url_host(v) for v in values]):
+            elif (
+                not masked and match_arg_key(key) not in MAILBOX_ARGS and types == {str}
+                and all(hosts := [_url_host(v) for v in values])
+            ):
                 allowed_hosts = sorted({host for host in hosts if host is not None})
                 rule.update(allow_hosts=allowed_hosts, schemes=["http", "https"])
                 fixture[key] = f"https://{allowed_hosts[0]}/"
@@ -397,7 +402,10 @@ def _suggest(path: Path, source: Path | None) -> int:
                 approval = True
             if masked:
                 approval = True
-            if key in required and (not masked or path_key):
+            if (
+                (key in required and (not masked or path_key))
+                or (normalize_name(tool).startswith("mcp__") and "within" in rule)
+            ):
                 rule["required"] = True
             rules[key] = rule
         tools[tool] = {"allow": True, "args": rules}
@@ -435,7 +443,7 @@ def _replay_check(
         return "deny", "session_taint"
     result = wall.check(tool, args, {**context, "tainted": session in sessions if sources else False},
                         defer_escalation=True)
-    if result.effect is not Effect.DENY and normalize_name(tool) in sources:
+    if result.effect is not Effect.DENY and is_taint_source(tool, sources):
         sessions.add(session)
     return result.effect.value, result.policy
 
@@ -463,13 +471,13 @@ def _replay(
                 record = json.loads(line)
                 tool, args, context = record["tool"], record["args"], record["context"]
                 original = Effect(record["effect"]).value
-                name = normalize_name(tool) if isinstance(tool, str) else None
+                name = tool if isinstance(tool, str) else None
                 if tool is None or any(record.get(flag) for flag in (
                     "rewritten", "args_redacted", "args_omitted", "context_redacted"
                 )) or record.get("policy") == "normalization" or any(
                     marker in json.dumps(args) for marker in ("<redacted>", "[REDACTED]")
                 ):
-                    if name in sources or name in original_sources:
+                    if name is not None and (is_taint_source(name, sources) or is_taint_source(name, original_sources)):
                         print(f"{audit}:{number}: cannot reconstruct taint from a skipped source call (audit line {number})",
                               file=sys.stderr)
                         return 1
@@ -518,6 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("args", help="tool arguments as JSON")
     test = commands.add_parser("test", help="run policy cases")
     test.add_argument("path", type=Path, metavar="POLICY")
+    test.add_argument("--cases", type=Path, help="run a shared cases file against this policy")
     test.add_argument("--baseline", type=Path, help="also fail if a case becomes allowed compared with this policy")
     doctor = commands.add_parser("doctor", help="check the installed Claude Code hook and run its policy cases")
     for command in (check, test, doctor):
@@ -556,7 +565,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "suggest":
         return _suggest(args.path, args.from_policy)
     if args.command == "test":
-        return _run_cases(args.path, args.cwd, args.baseline)
+        return _run_cases(args.path, args.cwd, args.baseline, args.cases)
     try:
         tool_args = json.loads(args.args)
         policies, default, _ = load_policy_file(args.path, audit_enabled=False)

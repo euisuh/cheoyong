@@ -61,32 +61,36 @@ def test_matches_denies_parent_path_traversal() -> None:
 
 def test_allow_hosts_denies_url_userinfo_trick() -> None:
     decision = check(
-        {"send_email": {"to": {"allow_hosts": ["example.com"]}}},
-        {"to": "https://example.com@evil.example/x"},
+        {"http_get": {"url": {"allow_hosts": ["example.com"]}}},
+        {"url": "https://example.com@evil.example/x"},
+        tool="http_get",
     )
     assert decision.effect is Effect.DENY
 
 
 def test_allow_hosts_accepts_casefolded_url_host() -> None:
     decision = check(
-        {"send_email": {"to": {"allow_hosts": ["example.com"]}}},
-        {"to": "https://EXAMPLE.COM/x"},
+        {"http_get": {"url": {"allow_hosts": ["example.com"]}}},
+        {"url": "https://EXAMPLE.COM/x"},
+        tool="http_get",
     )
     assert decision.effect is Effect.ALLOW
 
 
 def test_allow_hosts_bare_entry_denies_subdomain() -> None:
     decision = check(
-        {"send_email": {"to": {"allow_hosts": ["example.com"]}}},
-        {"to": "https://sub.example.com"},
+        {"http_get": {"url": {"allow_hosts": ["example.com"]}}},
+        {"url": "https://sub.example.com"},
+        tool="http_get",
     )
     assert decision.effect is Effect.DENY
 
 
 def test_allow_hosts_leading_dot_accepts_subdomain() -> None:
     decision = check(
-        {"send_email": {"to": {"allow_hosts": [".example.com"]}}},
-        {"to": "https://sub.example.com"},
+        {"http_get": {"url": {"allow_hosts": [".example.com"]}}},
+        {"url": "https://sub.example.com"},
+        tool="http_get",
     )
     assert decision.effect is Effect.ALLOW
 
@@ -110,10 +114,10 @@ def test_allow_hosts_denies_unparseable_or_hostless_value(value) -> None:
 def test_allow_hosts_denies_ip_unless_explicitly_allowlisted() -> None:
     value = "http://127.0.0.1:8080/x"
     denied = check(
-        {"send_email": {"to": {"allow_hosts": ["example.com"]}}}, {"to": value}
+        {"http_get": {"url": {"allow_hosts": ["example.com"]}}}, {"url": value}, tool="http_get"
     )
     allowed = check(
-        {"send_email": {"to": {"allow_hosts": ["127.0.0.1"]}}}, {"to": value}
+        {"http_get": {"url": {"allow_hosts": ["127.0.0.1"]}}}, {"url": value}, tool="http_get"
     )
     assert denied.effect is Effect.DENY
     assert allowed.effect is Effect.ALLOW
@@ -317,3 +321,9 @@ def test_enum_requires_nested_exact_types():
     assert check(rules, {"options": {"values": [1]}}).effect is Effect.ALLOW
     for value in (True, 1.0):
         assert check(rules, {"options": {"values": [value]}}).effect is Effect.DENY
+
+
+@pytest.mark.parametrize("value", ["https://example.com/path", "example.com", "a..b@example.com"])
+def test_recipient_host_rule_requires_explicit_mailbox(value):
+    rules = {"send_email": {"to": {"allow_hosts": ["example.com"]}}}
+    assert check(rules, {"to": value}).effect is Effect.DENY

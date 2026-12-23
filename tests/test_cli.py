@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from cheoyong.__main__ import main
 
 
@@ -358,7 +360,10 @@ def test_doctor_requires_matching_post_hook_for_taint(tmp_path, monkeypatch, cap
         assert "PostToolUse" in capsys.readouterr().err
 
 
-def test_replay_reconstructs_each_policys_sessions(tmp_path, capsys):
+@pytest.mark.parametrize(("pattern", "source_tool"), [
+    ("WebFetch", "WebFetch"), ("'mcp__docs__*'", "mcp__docs__read"),
+])
+def test_replay_reconstructs_each_policys_sessions(tmp_path, capsys, pattern, source_tool):
     baseline = tmp_path / "base.yaml"
     candidate = tmp_path / "candidate.yaml"
     policy = """\
@@ -367,11 +372,11 @@ default: allow
 taint: {sources: [WebFetch]}
 tools: {Bash: {when_tainted: deny}}
 """
-    baseline.write_text(policy)
+    baseline.write_text(policy.replace("WebFetch", pattern))
     candidate.write_text(policy.replace("[WebFetch]", "[WebSearch]"))
     log = tmp_path / "audit.jsonl"
     record = {"ts": "2026-01-01T12:00:00Z", "args": {}}
-    source = record | {"tool": "WebFetch", "effect": "allow", "context": {"session_id": "a", "tainted": False}}
+    source = record | {"tool": source_tool, "effect": "allow", "context": {"session_id": "a", "tainted": False}}
     outbound = record | {"tool": "Bash", "effect": "deny", "context": {"session_id": "a", "tainted": True}}
     other = outbound | {"effect": "allow", "context": {"session_id": "b", "tainted": True}}
     log.write_text("\n".join(map(json.dumps, [source, outbound, other])))
@@ -435,3 +440,31 @@ def test_suggest_requires_read_path_and_uses_project_relative_roots(tmp_path, ca
     assert main(["check", str(policy), "Read", json.dumps({
         "file_path": str(tmp_path / "second/src/main.py")
     }), *cwd]) == 2
+
+
+def test_suggest_requires_inferred_mcp_path(tmp_path, capsys):
+    log = tmp_path / "audit.jsonl"
+    tool = "mcp__files__read"
+    log.write_text(json.dumps({
+        "tool": tool, "effect": "allow", "context": {"cwd": str(tmp_path)},
+        "args": {"target": str(tmp_path / "notes.txt")},
+    }))
+    assert main(["suggest", str(log)]) == 0
+    policy = tmp_path / "draft.yaml"
+    policy.write_text(capsys.readouterr().out)
+    assert main(["test", str(policy), "--cwd", str(tmp_path)]) == 0
+    assert main(["check", str(policy), tool, "{}"]) == 2
+
+
+def test_shared_cases_score_and_compare_an_independent_policy(tmp_path, capsys):
+    policy = tmp_path / "candidate.yaml"
+    baseline = tmp_path / "baseline.yaml"
+    cases = tmp_path / "cases.yaml"
+    policy.write_text("version: 1\ndefault: allow\n")
+    baseline.write_text("version: 1\ndefault: deny\n")
+    cases.write_text("cases: [{tool: Read, args: {}, expect: allow}]\n")
+    args = ["test", str(policy), "--cases", str(cases)]
+    assert main(args) == 0
+    assert "1/1 cases passed" in capsys.readouterr().out
+    assert main([*args, "--baseline", str(baseline)]) == 2
+    assert "NEW ALLOW case 1 (Read)" in capsys.readouterr().out

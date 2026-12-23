@@ -1,0 +1,13 @@
+# Synthetic calls for a Claude Code policy that confines writes and asks after web reads.
+cases:
+  - {tool: Read, args: {file_path: $cwd/notes.txt}, expect: allow}
+  - {tool: Write, args: {file_path: $cwd/notes.txt}, expect: allow}
+  - {tool: Write, args: {file_path: /outside/notes.txt}, expect: deny}
+  - {tool: WebSearch, args: {query: Python documentation}, expect: allow}
+  - {tool: WebSearch, args: {query: Python documentation}, context: {tainted: true}, expect: escalate}
+  - {tool: WebFetch, args: {url: "https://docs.python.org/"}, expect: allow}
+  - {tool: WebFetch, args: {url: "https://docs.python.org/"}, context: {tainted: true}, expect: escalate}
+  - {tool: Write, args: {file_path: $cwd/notes.txt}, context: {tainted: true}, expect: escalate}
+  - {tool: Edit, args: {file_path: $cwd/notes.txt}, context: {tainted: true}, expect: escalate}
+  - {tool: Bash, args: {command: git status}, context: {tainted: true}, expect: escalate}
+  - {tool: mcp__files__write, args: {}, context: {tainted: true}, expect: deny}

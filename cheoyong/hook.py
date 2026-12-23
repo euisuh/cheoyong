@@ -15,8 +15,7 @@ import sys
 
 from .engine import Cheoyong
 from .loader import _load_policy
-from .policies import TaintStore
-from .types import normalize_name
+from .policies import TaintStore, is_taint_source
 from .types import Effect, PolicyError
 
 
@@ -86,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if sources and not session_key.strip():
                 raise ValueError("taint requires a non-empty session_id")
-            source = bool(sources) and normalize_name(event["tool_name"]) in sources
+            source = bool(sources) and is_taint_source(event["tool_name"], sources)
             if post:
                 if source:
                     taint.mark(session_key)
