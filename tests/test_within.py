@@ -106,6 +106,16 @@ def test_outside_checks_filesystem_identity_of_ancestors(tmp_path):
     assert wall.check("Write", {"path": str(alias / "new" / "notes.txt")}).effect is Effect.DENY
 
 
+@pytest.mark.parametrize("name", [".CLAUDE/settings.json", "claude.md", ".GitHub/workflows/x.yml", "CLAUDE.MD"])
+def test_outside_is_case_insensitive_without_existing_root(tmp_path, name):
+    wall = Cheoyong(
+        [arg_rules({"Write": {"path": {"outside": [str(tmp_path / ".claude"), str(tmp_path / "CLAUDE.md"),
+                                                    str(tmp_path / ".github")]}}})],
+        default=Effect.ALLOW,
+    )
+    assert wall.check("Write", {"path": str(tmp_path / name)}).effect is Effect.DENY
+
+
 def test_path_depth_is_bounded(root):
     assert check(root, str(root / ("part/" * 257))).effect is Effect.DENY
 

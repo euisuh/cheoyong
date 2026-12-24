@@ -105,14 +105,26 @@ class Cheoyong:
         except (OSError, ValueError) as exc:
             return Decision(Effect.DENY, f"audit_error: {type(exc).__name__}", "audit_error", args)
 
+    def commit(self, tool: str, args: dict[str, Any], context: dict[str, Any] | None = None) -> None:
+        """Charge rate-limit windows for a call whose commit was deferred (an approved ask)."""
+        with self._commit_lock:
+            call = ToolCall(tool, args, dict(context or {}))
+            if (failure := self._run_hook("commit", call)) is not None:
+                raise ValueError(failure.reason)
+
     def _run_hook(
-        self, name: str, call: ToolCall, before: Callable[[], None] | None = None
+        self,
+        name: str,
+        call: ToolCall,
+        before: Callable[[], None] | None = None,
+        *,
+        policies: bool = True,
     ) -> Decision | None:
         """Run `name` on every policy that has it; fail closed on any exception."""
         try:
             if before is not None:
                 before()
-            for policy in self.policies:
+            for policy in self.policies if policies else ():
                 hook = getattr(policy, name, None)
                 if hook is not None and (failure := hook(call)) is not None:
                     return failure
@@ -245,7 +257,12 @@ class Cheoyong:
                 if decision.effect is Effect.DENY:
                     return decision
                 decision = replace(decision, args=call.args)
-                if (failure := self._run_hook("commit", call, before_commit)) is not None:
+                # A deferred ask may be declined and PostToolUse never fires: charge
+                # policy windows there (Cheoyong.commit), but still reserve taint now.
+                deferred_ask = defer_escalation and decision.effect is Effect.ESCALATE
+                if (
+                    failure := self._run_hook("commit", call, before_commit, policies=not deferred_ask)
+                ) is not None:
                     decision = failure
                     error = _hook_error(failure)
                 return decision

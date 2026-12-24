@@ -452,7 +452,9 @@ def _contains(root: str, path: str) -> bool:
 
 
 def _outside_root_contains(root: str, path: str) -> bool:
-    if _contains(root, path):
+    # Case-insensitive file systems (macOS, Windows) keep the caller's case, so
+    # compare casefolded on every platform: over-denying is safe for `outside`.
+    if _contains(root, path) or _contains(root.casefold(), path.casefold()):
         return True
     try:
         identity = os.stat(root)

@@ -8,10 +8,12 @@ exits 1 is a non-blocking error in Claude Code, which would fail open.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
+import time
 
 from .engine import Cheoyong
 from .loader import _load_policy
@@ -20,6 +22,12 @@ from .types import Effect, PolicyError
 
 
 MAX_EVENT_BYTES = 8 * 1024 * 1024
+PENDING_TTL = 86400  # seconds a deferred ask may wait for its PostToolUse
+
+
+def _pending_path(state_dir: str | Path, session: str, tool: str, tool_input: object) -> Path:
+    digest = hashlib.sha256(json.dumps([session, tool, tool_input], sort_keys=True, default=str).encode()).hexdigest()
+    return Path(state_dir) / "pending" / digest
 
 
 def hook_parser() -> argparse.ArgumentParser:
@@ -87,6 +95,15 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("taint requires a non-empty session_id")
             source = bool(sources) and is_taint_source(event["tool_name"], sources)
             if post:
+                # ponytail: hash match; a rewritten input won't match, so that call is not charged.
+                pending = _pending_path(args.state_dir, session_key, event["tool_name"], event["tool_input"])
+                if pending.exists():
+                    pending.unlink(missing_ok=True)
+                    Cheoyong(policies, default=default).commit(
+                        event["tool_name"],
+                        event["tool_input"],
+                        {"session_id": session, "cwd": event.get("cwd"), "tainted": bool(sources) and taint.is_tainted(session_key)},
+                    )
                 if source:
                     taint.mark(session_key)
                 return 0
@@ -107,6 +124,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         if source and args.shadow:
             taint.mark(session_key)
+        if decision.effect is Effect.ESCALATE and not args.shadow:
+            pending = _pending_path(args.state_dir, session_key, event["tool_name"], tool_input)
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            for old in pending.parent.iterdir():
+                if now - old.stat().st_mtime > PENDING_TTL:
+                    old.unlink(missing_ok=True)
+            pending.touch()
     except json.JSONDecodeError as exc:
         print(f"{error_prefix}: JSONDecodeError: malformed JSON at line {exc.lineno}, column {exc.colno}",
               file=sys.stderr)

@@ -115,3 +115,6 @@ cases:
   - {tool: Write, args: {file_path: $cwd/.github/workflows/x.yml}, expect: deny}
   - {tool: Edit, args: {file_path: $cwd/.husky/pre-commit}, expect: deny}
   - {tool: Edit, args: {file_path: $cwd/CLAUDE.md}, expect: deny}
+  - {tool: Write, args: {file_path: $cwd/.CLAUDE/settings.json}, expect: deny}
+  - {tool: Write, args: {file_path: $cwd/claude.md}, expect: deny}
+  - {tool: Write, args: {file_path: $cwd/.GITHUB/workflows/x.yml}, expect: deny}
