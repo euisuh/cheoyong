@@ -479,13 +479,15 @@ def _replay_check(
 
 
 def _replay(
-    policy: Path, audit: Path, baseline: Path | None, new_allows: bool, fail_on_new_allows: bool
+    policy: Path, audit: Path, baseline: Path | None, new_allows: bool, fail_on_new_allows: bool,
+    coverage: bool = False,
 ) -> int:
     now = float("-inf")
     changes: Counter[tuple[str, str, str, str]] = Counter()
     examples: dict[tuple[str, str, str, str], int] = {}
     checked = skipped = 0
     number = 0
+    fired: Counter[tuple[str, str, str]] = Counter()
     try:
         policies, default, _, sources = _load_policy(policy, audit_enabled=False, clock=lambda: now)
         wall = Cheoyong(policies, default=default)
@@ -524,6 +526,7 @@ def _replay(
                     original, _ = _replay_check(original_wall, original_sources, original_sessions, tool, args, context)
                 effect, rule = _replay_check(wall, sources, sessions, tool, args, context)
                 checked += 1
+                fired[tool, rule, effect] += 1
                 if effect != original and (not new_allows or effect == "allow"):
                     change = (tool, rule, original, effect)
                     changes[change] += 1
@@ -535,6 +538,10 @@ def _replay(
     print(json.dumps({
         "checked": checked,
         "skipped": skipped,
+        **({"coverage": [
+            {"tool": tool, "policy": rule, "effect": effect, "count": count}
+            for (tool, rule, effect), count in sorted(fired.items())
+        ]} if coverage else {}),
         "changes": [
             {
                 "tool": tool, "policy": rule, "from": before, "to": after, "count": count,
@@ -578,6 +585,8 @@ def main(argv: list[str] | None = None) -> int:
     replay.add_argument("path", type=Path, metavar="POLICY")
     replay.add_argument("audit", type=Path, metavar="AUDIT")
     replay.add_argument("--baseline", type=Path, help="compare against this policy instead of logged decisions")
+    replay.add_argument("--coverage", action="store_true",
+                        help="also count calls by tool, deciding rule and effect; `tool_allowlist` or `default` means no argument rule fired")
     replay.add_argument("--new-allows", action="store_true", help="show only calls that become allowed")
     replay.add_argument(
         "--fail-on-new-allows", action="store_true",
@@ -593,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
             replay.error("--fail-on-new-allows requires --baseline")
         return _replay(
             args.path, args.audit, args.baseline, args.new_allows or args.fail_on_new_allows,
-            args.fail_on_new_allows,
+            args.fail_on_new_allows, args.coverage,
         )
     if args.command == "audit":
         return _audit(args.path)

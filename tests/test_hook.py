@@ -21,7 +21,7 @@ def event(tool, **tool_input):
 
 
 def test_allowed_call_exits_zero_silently(monkeypatch, capsys) -> None:
-    code, out, err = run(monkeypatch, capsys, event("Bash", command="git status"))
+    code, out, err = run(monkeypatch, capsys, event("Glob", pattern="**/*.py"))
     assert (code, out, err) == (0, "", "")
 
 
@@ -410,5 +410,11 @@ def test_example_web_search_taints_before_next_call(monkeypatch, capsys, tmp_pat
     monkeypatch.setenv("CHEOYONG_STATE_DIR", str(tmp_path))
     assert run(monkeypatch, capsys, event("WebSearch", query="Python documentation")) == (0, "", "")
     code, out, _ = run(monkeypatch, capsys, event("WebFetch", url="https://docs.python.org/"))
+    assert code == 0
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+def test_example_bash_asks_so_regex_bypasses_are_prompted(monkeypatch, capsys) -> None:
+    code, out, _ = run(monkeypatch, capsys, event("Bash", command="rm -r -f ~"))
     assert code == 0
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"

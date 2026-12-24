@@ -561,3 +561,17 @@ def test_shared_cases_score_and_compare_an_independent_policy(tmp_path, capsys):
     assert "1/1 cases passed" in capsys.readouterr().out
     assert main([*args, "--baseline", str(baseline)]) == 2
     assert "NEW ALLOW case 1 (Read)" in capsys.readouterr().out
+
+
+def test_replay_coverage_counts_deciding_rules(tmp_path, capsys):
+    policy = tmp_path / "policy.yaml"
+    policy.write_text("version: 1\ndefault: deny\ntools: {Read: {allow: true}}\n")
+    log = tmp_path / "audit.jsonl"
+    rows = [
+        {"ts": "2026-01-01T12:00:00Z", "context": {}, "effect": "allow", "tool": tool, "args": {}}
+        for tool in ("Read", "Read", "Bash")
+    ]
+    log.write_text("\n".join(map(json.dumps, rows)))
+    assert main(["replay", str(policy), str(log), "--coverage"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert {(c["tool"], c["effect"], c["count"]) for c in out["coverage"]} == {("Read", "allow", 2), ("Bash", "deny", 1)}
