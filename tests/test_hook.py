@@ -440,5 +440,8 @@ def test_example_enforcing_redact_covers_observe_redact():
     import yaml
 
     example = Path(__file__).resolve().parents[1] / "examples/claude-code"
-    load = lambda name: set(yaml.safe_load((example / name).read_text())["audit"]["redact"])
+
+    def load(name):
+        return set(yaml.safe_load((example / name).read_text())["audit"]["redact"])
+
     assert load("observe.yaml") <= load("policy.yaml")
