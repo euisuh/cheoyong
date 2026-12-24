@@ -35,6 +35,10 @@ def cli_confirm(call: ToolCall, decision: Decision) -> bool:
     return sys.stdin.readline().strip().casefold() in {"y", "yes"}
 
 
+def _hook_error(decision: Decision) -> str | None:
+    return decision.reason.partition(": ")[2] if decision.policy == "policy_error" else None
+
+
 class Cheoyong:
     """Evaluate policies in order and fail closed on policy errors.
 
@@ -100,6 +104,31 @@ class Cheoyong:
             return self._check(tool, args, context, allow_rewrite, defer_escalation, before_commit)
         except (OSError, ValueError) as exc:
             return Decision(Effect.DENY, f"audit_error: {type(exc).__name__}", "audit_error", args)
+
+    def commit(self, tool: str, args: dict[str, Any], context: dict[str, Any] | None = None) -> None:
+        """Charge rate-limit windows for a call without running checks (library callers)."""
+        with self._commit_lock:
+            call = ToolCall(tool, args, dict(context or {}))
+            if (failure := self._run_hook("commit", call)) is not None:
+                raise ValueError(failure.reason)
+
+    def _run_hook(
+        self,
+        name: str,
+        call: ToolCall,
+        before: Callable[[], None] | None = None,
+    ) -> Decision | None:
+        """Run `name` on every policy that has it; fail closed on any exception."""
+        try:
+            if before is not None:
+                before()
+            for policy in self.policies:
+                hook = getattr(policy, name, None)
+                if hook is not None and (failure := hook(call)) is not None:
+                    return failure
+        except Exception as exc:
+            return Decision(Effect.DENY, f"policy_error: {type(exc).__name__}", "policy_error", call.args)
+        return None
 
     def _check(
         self,
@@ -176,15 +205,9 @@ class Cheoyong:
                     decision = decided
                     return decision
                 if rewritten:
-                    try:
-                        for policy in self.policies:
-                            validate = getattr(policy, "validate_final", None)
-                            if validate is not None and (failure := validate(call)) is not None:
-                                decision = failure
-                                return decision
-                    except Exception as exc:
-                        error = type(exc).__name__
-                        decision = Decision(Effect.DENY, f"policy_error: {error}", "policy_error", call.args)
+                    if (failure := self._run_hook("validate_final", call)) is not None:
+                        decision = failure
+                        error = _hook_error(failure)
                         return decision
                     if not allow_rewrite:
                         decision = Decision(
@@ -217,20 +240,11 @@ class Cheoyong:
                             )
                         if approved:
                             transaction.enter_context(self._commit_lock)
-                            try:
-                                for policy in self.policies:
-                                    validate = getattr(policy, "validate_final", None)
-                                    if validate is not None and (failure := validate(call)) is not None:
-                                        decision = failure
-                                        return decision
-                                    recheck = getattr(policy, "recheck", None)
-                                    if recheck is not None and (failure := recheck(call)) is not None:
-                                        decision = failure
-                                        return decision
-                            except Exception as exc:
-                                error = type(exc).__name__
-                                decision = Decision(Effect.DENY, f"policy_error: {error}", "policy_error", call.args)
-                                return decision
+                            for hook in ("validate_final", "recheck"):
+                                if (failure := self._run_hook(hook, call)) is not None:
+                                    decision = failure
+                                    error = _hook_error(failure)
+                                    return decision
                 if decision is None:
                     decision = decided or Decision(
                         self.default,
@@ -241,21 +255,10 @@ class Cheoyong:
                 if decision.effect is Effect.DENY:
                     return decision
                 decision = replace(decision, args=call.args)
-                try:
-                    if before_commit is not None:
-                        before_commit()
-                    for policy in self.policies:
-                        commit = getattr(policy, "commit", None)
-                        if commit is not None:
-                            commit(call)
-                except Exception as exc:
-                    error = type(exc).__name__
-                    decision = Decision(
-                        Effect.DENY,
-                        f"policy_error: {error}",
-                        "policy_error",
-                        call.args,
-                    )
+                # An ask charges its rate-limit window now: parallel asks must not all see an empty window.
+                if (failure := self._run_hook("commit", call, before_commit)) is not None:
+                    decision = failure
+                    error = _hook_error(failure)
                 return decision
         except (OSError, ValueError) as exc:
             error = type(exc).__name__

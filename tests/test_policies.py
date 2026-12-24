@@ -59,6 +59,40 @@ def test_matches_denies_parent_path_traversal() -> None:
     assert "matches" in decision.reason
 
 
+@pytest.mark.parametrize("path", ["/workspace/v1..v2.diff", "/workspace/a..b.txt"])
+def test_matches_allows_dotdot_inside_a_name(path) -> None:
+    decision = check({"write_file": {"path": {"matches": r"^/workspace/"}}}, {"path": path}, "write_file")
+    assert decision.effect is Effect.ALLOW
+
+
+def test_taint_store_prunes_old_sessions(tmp_path) -> None:
+    from cheoyong.policies import TaintStore
+
+    now = [1000.0]
+    store = TaintStore(tmp_path, ttl=100, clock=lambda: now[0])
+    store.mark("old")
+    now[0] = 1050.0
+    store.mark("mid")
+    now[0] = 1120.0
+    store.mark("new")
+    assert not store.is_tainted("old")
+    assert store.is_tainted("mid") and store.is_tainted("new")
+    (tmp_path / "taint.json").write_text('{"legacy": true}')
+    store.mark("x")  # legacy flag is kept and restamped
+    assert store.is_tainted("legacy")
+
+
+def test_hook_failure_denies_at_every_site() -> None:
+    def boom(call):
+        raise RuntimeError("x")
+
+    engine = Cheoyong([lambda call: None], default=Effect.ALLOW)
+    for name in ("validate_final", "recheck", "commit"):
+        engine.policies = [type("P", (), {"__call__": lambda self, c: None, name: staticmethod(boom)})()]
+        decision = engine._run_hook(name, ToolCall("t", {}, {}))
+        assert decision.effect is Effect.DENY and decision.policy == "policy_error"
+
+
 def test_allow_hosts_denies_url_userinfo_trick() -> None:
     decision = check(
         {"http_get": {"url": {"allow_hosts": ["example.com"]}}},
@@ -327,3 +361,19 @@ def test_enum_requires_nested_exact_types():
 def test_recipient_host_rule_requires_explicit_mailbox(value):
     rules = {"send_email": {"to": {"allow_hosts": ["example.com"]}}}
     assert check(rules, {"to": value}).effect is Effect.DENY
+
+
+def test_taint_survives_ttl_while_session_is_active(tmp_path) -> None:
+    from cheoyong.policies import TaintStore
+
+    now = [0.0]
+    store = TaintStore(tmp_path, ttl=100, clock=lambda: now[0])
+    store.mark("a")
+    for t in (60, 120, 180, 240):  # resumed/active: each check refreshes last-seen
+        now[0] = float(t)
+        assert store.is_tainted("a")
+        store.mark("b")
+    assert store.is_tainted("a")
+    now[0] = 500.0  # silent for > ttl: expires
+    store.mark("c")
+    assert not store.is_tainted("a")

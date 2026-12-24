@@ -21,7 +21,7 @@ def event(tool, **tool_input):
 
 
 def test_allowed_call_exits_zero_silently(monkeypatch, capsys) -> None:
-    code, out, err = run(monkeypatch, capsys, event("Bash", command="git status"))
+    code, out, err = run(monkeypatch, capsys, event("Glob", pattern="**/*.py"))
     assert (code, out, err) == (0, "", "")
 
 
@@ -90,6 +90,22 @@ def test_rate_limit_persists_across_hook_invocations(monkeypatch, capsys, tmp_pa
         codes.append(main(["--policy", str(policy), *state]))
     assert codes == [0, 0, 2]
     assert "denied by rate_limit:bash" in capsys.readouterr().err
+
+
+def test_parallel_asks_charge_rate_limit_at_pre(monkeypatch, capsys, tmp_path) -> None:
+    policy = tmp_path / "p.yaml"
+    policy.write_text(
+        "version: 1\ndefault: allow\ntools:\n"
+        "  Bash:\n    sensitive: true\n    rate_limit: {max: 1, per_seconds: 3600}\n"
+    )
+    flags = ["--policy", str(policy), "--state-dir", str(tmp_path / "state")]
+    results = []
+    for _ in range(3):  # PreToolUse events arrive before any PostToolUse
+        monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="ls")))
+        results.append((main(flags), capsys.readouterr().out))
+    assert [code for code, _ in results] == [0, 2, 2]
+    assert json.loads(results[0][1])["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert not (tmp_path / "state" / "pending").exists()
 
 
 def test_rate_limit_state_error_blocks(monkeypatch, capsys, tmp_path) -> None:
@@ -163,7 +179,7 @@ def test_opt_in_rewrites_and_preserves_pending_approval(
         result = json.loads(output.out)["hookSpecificOutput"]
         assert result["updatedInput"] == {"command": "echo [REDACTED]"}
         assert result.get("permissionDecision") == ("ask" if sensitive else None)
-    # Deferred prompts consume quota, so the third attempt is rate limited either way.
+    # Allowed calls and asks both consume quota at once.
     assert invoke("--rewrite-input")[0] == 2
     records = [json.loads(line) for line in audit.read_text().splitlines()]
     assert records[0]["effect"] == "deny"
@@ -412,3 +428,20 @@ def test_example_web_search_taints_before_next_call(monkeypatch, capsys, tmp_pat
     code, out, _ = run(monkeypatch, capsys, event("WebFetch", url="https://docs.python.org/"))
     assert code == 0
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+def test_example_bash_asks_so_regex_bypasses_are_prompted(monkeypatch, capsys) -> None:
+    code, out, _ = run(monkeypatch, capsys, event("Bash", command="rm -r -f ~"))
+    assert code == 0
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+def test_example_enforcing_redact_covers_observe_redact():
+    import yaml
+
+    example = Path(__file__).resolve().parents[1] / "examples/claude-code"
+
+    def load(name):
+        return set(yaml.safe_load((example / name).read_text())["audit"]["redact"])
+
+    assert load("observe.yaml") <= load("policy.yaml")

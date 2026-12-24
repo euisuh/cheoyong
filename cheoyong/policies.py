@@ -95,22 +95,44 @@ def when_tainted(tool: str, effect: Effect) -> Policy:
 class TaintStore:
     """Per-session taint flags in `taint.json`, shared across hook processes."""
 
-    def __init__(self, directory: str | Path) -> None:
+    def __init__(
+        self, directory: str | Path, *, ttl: float = 30 * 86400, clock: Callable[[], float] = time.time
+    ) -> None:
         self.path = Path(directory) / "taint.json"
+        self.ttl = ttl  # entries older than this are pruned when a session is marked
+        self.clock = clock
 
     def _read(self) -> dict[str, Any]:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
-        if not isinstance(data, dict) or any(type(flag) is not bool for flag in data.values()):
+        # Values are first-marked timestamps; legacy files hold `true`.
+        if not isinstance(data, dict) or any(
+            type(flag) not in (bool, int, float) or (type(flag) is not bool and not math.isfinite(flag))
+            for flag in data.values()
+        ):
             raise ValueError(f"{self.path}: malformed taint state")
         return data
 
-    def is_tainted(self, session: str) -> bool:
-        return self._read().get(session) is True  # reads never see partial writes: writes rename
+    def _live(self, data: dict[str, Any], now: float) -> dict[str, Any]:
+        # Legacy `true` entries carry no age: restamp them so they expire too.
+        live = {k: (now if v is True else v) for k, v in data.items() if v is not False}
+        return {k: v for k, v in live.items() if now - v <= self.ttl}
 
-    def mark(self, session: str) -> None:
+    def is_tainted(self, session: str) -> bool:
+        stamp = self._read().get(session, False)  # reads never see partial writes: writes rename
+        if stamp is False:
+            return False
+        # Prune by last-seen: an active or resumed session keeps its taint alive.
+        if stamp is not True and self.clock() - stamp > self.ttl / 2:
+            try:
+                self.mark(session, refresh=True)
+            except OSError:
+                pass  # still tainted; a failed refresh must not clear it
+        return True
+
+    def mark(self, session: str, *, refresh: bool = False) -> None:
         try:
             import fcntl
         except ImportError as exc:
@@ -120,15 +142,24 @@ class TaintStore:
         with open(self.path.with_suffix(".lock"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             data = self._read()
-            if data.get(session) is True:
+            now = self.clock()
+            live = self._live(data, now)
+            if live == data and session in live and not refresh:
                 return
+            if refresh or session not in live:
+                live[session] = now
             fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".taint-")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as file:
-                    json.dump({**data, session: True}, file)
+                    json.dump(live, file)
                 os.replace(tmp, self.path)
             finally:
                 Path(tmp).unlink(missing_ok=True)
+
+
+def _has_dotdot(item: str) -> bool:
+    # Only a whole `..` path segment traverses; `v1..v2.diff` is a plain name.
+    return ".." in item.replace("\\", "/").split("/")
 
 
 def _reject_constant(name: str) -> float:
@@ -421,7 +452,9 @@ def _contains(root: str, path: str) -> bool:
 
 
 def _outside_root_contains(root: str, path: str) -> bool:
-    if _contains(root, path):
+    # Case-insensitive file systems (macOS, Windows) keep the caller's case, so
+    # compare casefolded on every platform: over-denying is safe for `outside`.
+    if _contains(root, path) or _contains(root.casefold(), path.casefold()):
         return True
     try:
         identity = os.stat(root)
@@ -530,8 +563,12 @@ def arg_rules(rules: dict, *, path_rules: dict | None = None) -> Policy:
                 if cwd is None:
                     return violation(call, arg, "matches")
                 pattern = re.compile(pattern.replace("$cwd", re.escape(cwd)))
-            strings = tuple(_strings(value))
-            if any(".." in item for item in strings) or not strings or any(
+            raw = tuple(_strings(value))
+            strings = raw
+            if isinstance(constraint["matches"], str):
+                # cwd is resolved; match the resolved path too so symlinked cwds work.
+                strings = tuple(s if pattern.search(s) else (_resolved_path(s) or s) for s in raw)
+            if any(_has_dotdot(item) for item in raw) or not strings or any(
                 pattern.search(item) is None for item in strings
             ):
                 return violation(call, arg, "matches")

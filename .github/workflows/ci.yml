@@ -49,3 +49,4 @@ jobs:
       - run: python -m pip install ".[dev]"
       - run: python -c "import cheoyong"
       - run: python -m pytest -q tests/test_engine.py
+      - run: python -m pytest -q tests/test_within.py -k outside

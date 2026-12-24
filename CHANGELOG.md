@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+- Charge rate-limit windows when an ask is issued (PreToolUse), so parallel asks cannot exceed `max`. Removes the pending-file mechanism and its double-charge, race and rewrite leaks. A declined prompt now uses a slot.
+- `replay --fail-on-new-allows` exits 2 when records were skipped, unless `--allow-skipped` is passed.
+- Example policy: protect `~/.netrc`, `~/.config/gh`, `~/.docker/config.json`; `cheoyong test` expands `~` in cases.
+
 ## 0.2.0 — 2026-12-22
 - Add `cheoyong-hook --shadow` to audit decisions without blocking.
 - Add backed-up hook setup with `init --write`, an observation template with `init --observe`, and audit decision replay.
