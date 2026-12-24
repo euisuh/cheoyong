@@ -121,9 +121,18 @@ class TaintStore:
         return {k: v for k, v in live.items() if now - v <= self.ttl}
 
     def is_tainted(self, session: str) -> bool:
-        return self._read().get(session, False) is not False  # reads never see partial writes: writes rename
+        stamp = self._read().get(session, False)  # reads never see partial writes: writes rename
+        if stamp is False:
+            return False
+        # Prune by last-seen: an active or resumed session keeps its taint alive.
+        if stamp is not True and self.clock() - stamp > self.ttl / 2:
+            try:
+                self.mark(session, refresh=True)
+            except OSError:
+                pass  # still tainted; a failed refresh must not clear it
+        return True
 
-    def mark(self, session: str) -> None:
+    def mark(self, session: str, *, refresh: bool = False) -> None:
         try:
             import fcntl
         except ImportError as exc:
@@ -135,9 +144,10 @@ class TaintStore:
             data = self._read()
             now = self.clock()
             live = self._live(data, now)
-            if live == data and session in live:
+            if live == data and session in live and not refresh:
                 return
-            live.setdefault(session, now)
+            if refresh or session not in live:
+                live[session] = now
             fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".taint-")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as file:
@@ -551,8 +561,12 @@ def arg_rules(rules: dict, *, path_rules: dict | None = None) -> Policy:
                 if cwd is None:
                     return violation(call, arg, "matches")
                 pattern = re.compile(pattern.replace("$cwd", re.escape(cwd)))
-            strings = tuple(_strings(value))
-            if any(_has_dotdot(item) for item in strings) or not strings or any(
+            raw = tuple(_strings(value))
+            strings = raw
+            if isinstance(constraint["matches"], str):
+                # cwd is resolved; match the resolved path too so symlinked cwds work.
+                strings = tuple(s if pattern.search(s) else (_resolved_path(s) or s) for s in raw)
+            if any(_has_dotdot(item) for item in raw) or not strings or any(
                 pattern.search(item) is None for item in strings
             ):
                 return violation(call, arg, "matches")

@@ -8,7 +8,7 @@ default: deny
 taint:
   sources: [WebFetch, WebSearch]
 audit:
-  redact: [content, old_string, new_string, command, prompt, pattern]
+  redact: [content, old_string, new_string, command, prompt, pattern, password, token, api_key, authorization, cookie]
 tools:
   Read:
     allow: true

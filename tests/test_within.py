@@ -145,3 +145,15 @@ def test_global_denies_checks_resolved_path_from_tool_rule(tmp_path):
     context = {"cwd": str(project)}
     assert wall.check("Read", {"path": str(alias)}, context).effect is Effect.DENY
     assert wall.check("Read", {"path": str(project / "public.txt")}, context).effect is Effect.ALLOW
+
+
+def test_matches_cwd_allows_symlinked_cwd_but_not_dotdot(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    wall = Cheoyong([arg_rules({"read": {"path": {"matches": "^$cwd/"}}})], default=Effect.ALLOW)
+    context = {"cwd": str(link)}
+    assert wall.check("read", {"path": str(link / "x")}, context).effect is Effect.ALLOW
+    assert wall.check("read", {"path": str(link / "a" / ".." / "x")}, context).effect is Effect.DENY
+    assert wall.check("read", {"path": str(tmp_path / "x")}, context).effect is Effect.DENY

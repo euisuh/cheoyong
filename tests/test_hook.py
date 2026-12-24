@@ -418,3 +418,11 @@ def test_example_bash_asks_so_regex_bypasses_are_prompted(monkeypatch, capsys) -
     code, out, _ = run(monkeypatch, capsys, event("Bash", command="rm -r -f ~"))
     assert code == 0
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+def test_example_enforcing_redact_covers_observe_redact():
+    import yaml
+
+    example = Path(__file__).resolve().parents[1] / "examples/claude-code"
+    load = lambda name: set(yaml.safe_load((example / name).read_text())["audit"]["redact"])
+    assert load("observe.yaml") <= load("policy.yaml")

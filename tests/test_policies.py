@@ -361,3 +361,19 @@ def test_enum_requires_nested_exact_types():
 def test_recipient_host_rule_requires_explicit_mailbox(value):
     rules = {"send_email": {"to": {"allow_hosts": ["example.com"]}}}
     assert check(rules, {"to": value}).effect is Effect.DENY
+
+
+def test_taint_survives_ttl_while_session_is_active(tmp_path) -> None:
+    from cheoyong.policies import TaintStore
+
+    now = [0.0]
+    store = TaintStore(tmp_path, ttl=100, clock=lambda: now[0])
+    store.mark("a")
+    for t in (60, 120, 180, 240):  # resumed/active: each check refreshes last-seen
+        now[0] = float(t)
+        assert store.is_tainted("a")
+        store.mark("b")
+    assert store.is_tainted("a")
+    now[0] = 500.0  # silent for > ttl: expires
+    store.mark("c")
+    assert not store.is_tainted("a")
