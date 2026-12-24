@@ -167,10 +167,8 @@ def test_deferred_approval_uses_persistent_quota(tmp_path):
             default=Effect.ALLOW,
         ).check("send", {}, defer_escalation=True)
 
-    # A deferred ask is not charged until PostToolUse commits it: a declined prompt keeps its slot.
+    # A deferred ask charges the window at once, so a second ask is blocked.
     assert check().effect is Effect.ESCALATE
-    assert check().effect is Effect.ESCALATE
-    Cheoyong([rate_limit("send", 1, 60, store=FileWindowStore(tmp_path))], default=Effect.ALLOW).commit("send", {})
     assert check().policy == "rate_limit:send"
 
 

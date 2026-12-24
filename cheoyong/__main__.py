@@ -30,6 +30,8 @@ from .types import Effect, PolicyError, match_arg_key, normalize_name
 def _expand_cwd(value: Any, cwd: Path) -> Any:
     if isinstance(value, str) and (value == "$cwd" or value.startswith("$cwd/")):
         return str(cwd) + value[4:]
+    if isinstance(value, str) and (value == "~" or value.startswith("~/")):
+        return os.path.expanduser(value)  # same expansion the policy rules use
     if isinstance(value, dict):
         return {key: _expand_cwd(item, cwd) for key, item in value.items()}
     if isinstance(value, list):
@@ -480,7 +482,7 @@ def _replay_check(
 
 def _replay(
     policy: Path, audit: Path, baseline: Path | None, new_allows: bool, fail_on_new_allows: bool,
-    coverage: bool = False,
+    coverage: bool = False, allow_skipped: bool = False,
 ) -> int:
     now = float("-inf")
     changes: Counter[tuple[str, str, str, str]] = Counter()
@@ -553,6 +555,10 @@ def _replay(
     if fail_on_new_allows and not checked:
         print("Replay gate evaluated zero calls", file=sys.stderr)
         return 2
+    if fail_on_new_allows and skipped and not allow_skipped:
+        # Redacted, rewritten or omitted records are not replayed, so the gate cannot vouch for them.
+        print(f"Replay gate skipped {skipped} records; pass --allow-skipped to accept", file=sys.stderr)
+        return 2
     return 2 if fail_on_new_allows and changes else 0
 
 
@@ -592,6 +598,10 @@ def main(argv: list[str] | None = None) -> int:
         "--fail-on-new-allows", action="store_true",
         help="require --baseline, report audit line numbers, and exit 2 on newly allowed calls or zero evaluated calls",
     )
+    replay.add_argument(
+        "--allow-skipped", action="store_true",
+        help="with --fail-on-new-allows, do not fail when redacted, rewritten or omitted records were skipped",
+    )
     args = parser.parse_args(argv)
     if args.command == "init":
         return _init(write=args.write, observe=args.observe)
@@ -602,7 +612,7 @@ def main(argv: list[str] | None = None) -> int:
             replay.error("--fail-on-new-allows requires --baseline")
         return _replay(
             args.path, args.audit, args.baseline, args.new_allows or args.fail_on_new_allows,
-            args.fail_on_new_allows, args.coverage,
+            args.fail_on_new_allows, args.coverage, args.allow_skipped,
         )
     if args.command == "audit":
         return _audit(args.path)

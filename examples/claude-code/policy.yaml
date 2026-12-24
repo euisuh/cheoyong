@@ -17,7 +17,7 @@ tools:
         <<: &project_read
           type: str
           within: [$cwd]
-          outside: [~/.ssh, ~/.aws, ~/.env, $cwd/.ssh, $cwd/.aws, $cwd/.env]
+          outside: [~/.ssh, ~/.aws, ~/.env, ~/.netrc, ~/.config/gh, ~/.docker/config.json, $cwd/.ssh, $cwd/.aws, $cwd/.env, $cwd/.netrc]
           denies: '(^|/)(\.env|\.ssh|\.aws|id_rsa)'
         required: true
       "*": {}
@@ -88,6 +88,9 @@ cases:
   - {tool: Bash, args: {command: "touch .claude/settings.local.json"}, expect: deny}
   - {tool: Grep, args: {pattern: ".", path: ~/.ssh}, expect: deny}
   - {tool: Read, args: {file_path: ~/.ssh/id_rsa}, expect: deny}
+  - {tool: Read, args: {file_path: ~/.netrc}, expect: deny}
+  - {tool: Read, args: {file_path: ~/.config/gh/hosts.yml}, expect: deny}
+  - {tool: Read, args: {file_path: ~/.docker/config.json}, expect: deny}
   - {tool: mcp__x__y, args: {}, expect: deny}
   - {tool: Glob, args: {pattern: "**/*.py"}, expect: allow}
   - {tool: Grep, args: {pattern: foo}, expect: allow}

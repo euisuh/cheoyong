@@ -92,29 +92,20 @@ def test_rate_limit_persists_across_hook_invocations(monkeypatch, capsys, tmp_pa
     assert "denied by rate_limit:bash" in capsys.readouterr().err
 
 
-def test_declined_ask_keeps_rate_limit_slot_until_post_hook(monkeypatch, capsys, tmp_path) -> None:
+def test_parallel_asks_charge_rate_limit_at_pre(monkeypatch, capsys, tmp_path) -> None:
     policy = tmp_path / "p.yaml"
     policy.write_text(
         "version: 1\ndefault: allow\ntools:\n"
-        "  Bash:\n    sensitive: true\n    rate_limit: {max: 1, per_seconds: 60}\n"
+        "  Bash:\n    sensitive: true\n    rate_limit: {max: 1, per_seconds: 3600}\n"
     )
     flags = ["--policy", str(policy), "--state-dir", str(tmp_path / "state")]
-
-    def pre():
+    results = []
+    for _ in range(3):  # PreToolUse events arrive before any PostToolUse
         monkeypatch.setattr("sys.stdin", io.StringIO(event("Bash", command="ls")))
-        code = main(flags)
-        return code, capsys.readouterr().out
-
-    def post():
-        payload = json.loads(event("Bash", command="ls")) | {"hook_event_name": "PostToolUse"}
-        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
-        assert main(flags) == 0
-
-    for _ in range(2):  # declined prompts never reach PostToolUse
-        code, out = pre()
-        assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
-    post()  # approved and ran
-    assert pre()[0] == 2
+        results.append((main(flags), capsys.readouterr().out))
+    assert [code for code, _ in results] == [0, 2, 2]
+    assert json.loads(results[0][1])["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert not (tmp_path / "state" / "pending").exists()
 
 
 def test_rate_limit_state_error_blocks(monkeypatch, capsys, tmp_path) -> None:
@@ -188,12 +179,12 @@ def test_opt_in_rewrites_and_preserves_pending_approval(
         result = json.loads(output.out)["hookSpecificOutput"]
         assert result["updatedInput"] == {"command": "echo [REDACTED]"}
         assert result.get("permissionDecision") == ("ask" if sensitive else None)
-    # Allowed calls consume quota at once; deferred prompts wait for PostToolUse.
-    assert invoke("--rewrite-input")[0] == (0 if sensitive else 2)
+    # Allowed calls and asks both consume quota at once.
+    assert invoke("--rewrite-input")[0] == 2
     records = [json.loads(line) for line in audit.read_text().splitlines()]
     assert records[0]["effect"] == "deny"
     assert records[1]["effect"] == ("escalate" if sensitive else "allow")
-    assert records[-1]["policy"].startswith("sensitive" if sensitive else "rate_limit")
+    assert records[-1]["policy"].startswith("rate_limit")
     assert records[1]["approved"] is None
     assert "FIXTURE" not in audit.read_text()
 
